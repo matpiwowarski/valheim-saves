@@ -78,6 +78,8 @@ Optional agent: install [Claude Code](https://claude.com/claude-code), go to the
 
 Forgot to save and someone else wants to play? Save as soon as you can; until then the lock stays on you.
 
+Played without loading first (e.g. you copied the world by hand)? Just run `/save` anyway. The script notices there was no lock, shows your save number next to the repo's and asks you to confirm before uploading.
+
 ## What protects your progress
 
 - **`HOST.lock`** – only one person at a time can load and save the world. Two people loading at the same moment? The faster push wins, the other one gets a message.
@@ -108,6 +110,10 @@ Valheim's own `Gayheim_backup_auto-*` folders next to it are not synced. A diffe
 
 The world is split into small chunk files (a few MB in total), so it lives in plain git without Git LFS. Only changed chunks are stored on each save, so the repo grows slowly. The script refuses to upload any single file over 95 MB (GitHub's limit is 100 MB); if that ever happens, ask the agent to set up Git LFS.
 
+## Tests
+
+`tests/run-tests.sh` (bash) and `tests/run-tests.sh ps` (PowerShell) run the scripts end-to-end against a throwaway repo and fake game folders; they never touch your real world. GitHub Actions runs both on Linux, macOS and Windows after every change to the scripts.
+
 ## Files in this repo
 
 ```
@@ -119,4 +125,5 @@ scripts/saver.ps1  script for Windows PowerShell
 saver.conf         world name
 CLAUDE.md          rules for the agent
 .claude/commands/  the /load, /save, /status, /release and /setup commands
+tests/             end-to-end tests of the scripts
 ```

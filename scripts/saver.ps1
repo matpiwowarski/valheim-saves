@@ -88,10 +88,11 @@ function Repo-HasWorld { Valid-World $RepoW }
 function Local-HasWorld { Valid-World $LocalW }
 
 function Folder-Signature($dir) {
-  $root = (Resolve-Path $dir).Path
-  $items = Get-ChildItem -File -Recurse -Force $dir | Where-Object { $_.Name -notin $Junk -and $_.Name -notlike "._*" } | Sort-Object FullName | ForEach-Object {
-    $_.FullName.Substring($root.Length).TrimStart('\', '/') + "|" + (Get-FileHash $_.FullName).Hash
-  }
+  # Relative names (-Name) avoid short/long path mismatches (e.g. C:\Users\RUNNER~1 vs runneradmin).
+  $items = Get-ChildItem -File -Recurse -Force -Name $dir |
+    Where-Object { $leaf = Split-Path -Leaf $_; $leaf -notin $Junk -and $leaf -notlike "._*" } |
+    Sort-Object |
+    ForEach-Object { $_.Replace('\', '/') + "|" + (Get-FileHash (Join-Path $dir $_)).Hash }
   return ($items -join "`n")
 }
 function Same-World {
