@@ -22,6 +22,8 @@ All world handling goes through one script. Never copy world files by hand.
 | load the world and become host | `./saver load` | `.\saver.cmd load` |
 | save the world and stop hosting | `./saver save` | `.\saver.cmd save` |
 | stop hosting without saving | `./saver release` | `.\saver.cmd release` |
+| post "server started" + join code/password to Discord | `./saver announce --code <code> --password <pw>` | `.\saver.cmd announce --code <code> --password <pw>` |
+| store this computer's Discord webhook (once) | `./saver webhook <url>` | `.\saver.cmd webhook <url>` |
 | one-time fix after the owner compacted the history | `./saver resync` | `.\saver.cmd resync` |
 
 Options: `--yes` (confirm a warning), `--force` (ignore someone else's lock), `--keep-lock` (save but keep hosting). Both implementations behave identically. On Windows prefer `.\saver.cmd` from PowerShell; if your shell is Git Bash, `./saver` works too.
@@ -41,7 +43,8 @@ The script is non-interactive when run by an agent: instead of asking, it stops 
 ### Load ("I want to play / host")
 1. `./saver status`; tell the user who is hosting (if anyone) and when the world was last saved.
 2. `./saver load`, then handle the exit code:
-   - 0: the world is in the game and the user is the host. Tell them: start Valheim → Start Game → **Gayheim** → tick **Start server** → Start. Friends join via Steam or the join code. When done: quit the game and ask you to save.
+   - 0: the world is in the game and the user is the host. Tell them: start Valheim → Start Game → **Gayheim** → tick **Start server** (set a password if they want) → Start. When done: quit the game and ask you to save.
+3. Once the server is running, ask for the **join code** (shown in game, e.g. in the server/invite panel) and the **server password** (if any). Then run `./saver announce --code <code> --password <password>` to post them to the group's Discord. If they have no code/password, run it without those options (friends join via Steam). If it says no webhook is set, follow the Discord step in docs/FIRST-TIME-SETUP.md (or skip announcing).
    - 2: someone else is hosting. `--force` only if the user confirms that person is definitely not playing (their unsaved progress would be lost).
    - 3: their local world is newer than the repo (maybe unsaved progress). Options: save their version first, or overwrite it with the repo version (`--yes`; a backup goes to `.backups/`).
    - 4 / 1: as in the table above.
@@ -85,6 +88,7 @@ Follow [docs/FIRST-TIME-SETUP.md](docs/FIRST-TIME-SETUP.md) step by step. `./sav
 - Game folder: macOS `~/Library/Application Support/IronGate/Valheim/worlds_local/Gayheim/`, Windows `%USERPROFILE%\AppData\LocalLow\IronGate\Valheim\worlds_local\Gayheim\`, Linux `~/.config/unity3d/IronGate/Valheim/worlds_local/Gayheim/`. Override with `VALHEIM_WORLDS_DIR`.
 - Valheim's own `Gayheim_backup_auto-*` folders are never synced.
 - `scripts/compact-history.sh` – owner-only history compaction (see docs/COMPACT-HISTORY.md). `status`/`doctor` warn when the history passes 750 MB.
+- Discord: GitHub Actions posts lock/save events (secret `DISCORD_WEBHOOK_URL`). The join code and password are **never** sent through GitHub (the repo is public); `announce` posts them straight from the host's computer using the webhook stored in `.git/config` (`valheim.discordWebhook`). Never write the webhook URL, a join code or a password into any file in the repo, a commit message or `HOST.lock`.
 - Player characters (`.fch`) are not synced: each player keeps their own character locally.
 - World files are small, so they're stored in plain git (no LFS). The script sets `http.postBuffer` (without it GitHub answers multi-MB uploads with HTTP 400) and refuses files over 95 MB.
 

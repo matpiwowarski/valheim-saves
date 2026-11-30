@@ -127,7 +127,9 @@ The world is split into small chunk files (a few MB in total), so it lives in pl
 
 ## Discord notifications
 
-A GitHub Action (`.github/workflows/discord.yml`) posts to the group's Discord channel when someone starts hosting, saves the world or releases the lock. Players don't set anything up. The webhook URL is stored only as the repo secret `DISCORD_WEBHOOK_URL` (never in the code, since the repo is public). To test it: Actions → discord → Run workflow.
+**Join code and password:** after starting the server, the host (or their AI agent) runs `./saver announce --code 123456 --password secret` and the group's channel gets "🟢 X started the Gayheim server" with the code and the password hidden as a spoiler. This goes straight from the host's computer to Discord, never through GitHub, because the repo is public. Each player stores the webhook URL once with `./saver webhook <url>` (ask the owner for it privately); it lives only in `.git/config`.
+
+**Lock and save events:** a GitHub Action (`.github/workflows/discord.yml`) posts to the group's Discord channel when someone starts hosting, saves the world or releases the lock. Players don't set anything up. The webhook URL is stored only as the repo secret `DISCORD_WEBHOOK_URL` (never in the code, since the repo is public). To test it: Actions → discord → Run workflow.
 
 ## When the repo gets big
 

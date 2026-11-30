@@ -15,6 +15,10 @@
 #                          release the host lock without saving the world
 #   doctor                 check this computer is ready (git, GitHub sign-in, write access, game folder)
 #   resync   [--yes]       one-time switch after the owner compacted the history (docs/COMPACT-HISTORY.md)
+#   announce --code <join code> [--password <pw>]
+#                          post "server started" with join code/password to Discord, straight from this computer
+#   webhook  [<url>|--remove]
+#                          store this computer's Discord webhook URL (in .git/config only, never committed)
 #
 # Options:
 #   --yes        confirm warnings about possibly losing progress
@@ -585,6 +589,8 @@ cmd_doctor() {
   else note "world $WORLD is not in the game folder yet (that's fine: './saver load' puts it there)"; fi
   if game_running; then note "Valheim is running (close it before load/save)"; fi
 
+  if [ -n "$(webhook_url)" ]; then good "Discord webhook set (announce works)"
+  else note "no Discord webhook on this computer (optional; needed to post the join code: ./saver webhook <url>)"; fi
   local mb; mb="$(repo_size_mb)"
   if [ "${mb:-0}" -ge "$REPO_WARN_MB" ]; then note "repo history is ${mb} MB: time to compact it (docs/COMPACT-HISTORY.md)"
   else good "repo history size OK (${mb} MB)"; fi
@@ -617,16 +623,85 @@ cmd_resync() {
   ok "Done: your copy now follows GitHub's compacted history."
 }
 
+# ---------- Discord (direct from this computer; the webhook URL never goes into the repo) ----------
+webhook_url() { echo "${VALHEIM_DISCORD_WEBHOOK:-$(git config --local --get valheim.discordWebhook 2>/dev/null)}"; }
+valid_webhook() { printf '%s' "$1" | grep -qE '^https://((ptb|canary)\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$'; }
+
+json_escape() {
+  # minimal JSON string escaping for bash 3.2 (no jq needed)
+  printf '%s' "$1" | tr '\t' ' ' | tr -d '\000-\010\013-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'
+}
+
+discord_post() {
+  local url; url="$(webhook_url)"
+  local body
+  body="{\"username\":\"Valheim saver\",\"allowed_mentions\":{\"parse\":[]},\"content\":\"$(json_escape "$1")\"}"
+  if [ -n "${VALHEIM_DISCORD_DRY_RUN:-}" ]; then printf 'DRY RUN, would post: %s\n' "$body"; return 0; fi
+  command -v curl >/dev/null || fail "curl is missing, can't post to Discord."
+  local code
+  code="$(printf '%s' "$body" | curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$url" 2>/dev/null)"
+  case "$code" in
+    2*) return 0 ;;
+    401|403|404) fail "Discord rejected the webhook (HTTP $code). It may have been deleted; ask the owner for the current URL and run: ./saver webhook <url>" ;;
+    *) fail "Could not post to Discord (HTTP ${code:-no answer}). Check the internet connection and try again." ;;
+  esac
+}
+
+cmd_webhook() {
+  # ./saver webhook <url>   store the Discord webhook for this computer (only in .git/config, never committed)
+  # ./saver webhook         show whether one is set
+  # ./saver webhook --remove
+  local arg="${ARG1:-}"
+  if [ -z "$arg" ]; then
+    local u; u="$(webhook_url)"
+    if [ -n "$u" ]; then ok "Discord webhook is set on this computer (…${u: -6})."; else info "No Discord webhook set. Ask the repo owner for the URL (privately) and run: ./saver webhook <url>"; fi
+    return 0
+  fi
+  if [ "$arg" = "--remove" ]; then git config --local --unset valheim.discordWebhook 2>/dev/null; ok "Discord webhook removed from this computer."; return 0; fi
+  valid_webhook "$arg" || fail "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)."
+  git config --local valheim.discordWebhook "$arg"
+  ok "Discord webhook saved for this computer only (in .git/config, never uploaded)."
+}
+
+cmd_announce() {
+  # ./saver announce --code <join code> [--password <password>]
+  require_tools
+  local me; me="$(nick)"
+  [ -n "$(webhook_url)" ] || fail "No Discord webhook set on this computer. Ask the repo owner for the URL (privately) and run: ./saver webhook <url>"
+  local holder; holder="$(lock_holder)"
+  [ "$holder" = "$me" ] || warn "You don't hold the host lock (holder: ${holder:-nobody}). Announcing anyway."
+  local code="${OPT_CODE:-}" pw="${OPT_PASSWORD:-${VALHEIM_SERVER_PASSWORD:-}}"
+  if [ -z "$code" ] && [ -t 0 ]; then printf 'Join code (shown in game after the server starts): '; read -r code; fi
+  if [ -z "$pw" ] && [ -t 0 ]; then printf 'Server password (leave empty if none): '; read -r pw; fi
+  code="$(printf '%s' "$code" | tr -d '\r\n' | sed 's/^ *//;s/ *$//')"
+  pw="$(printf '%s' "$pw" | tr -d '\r\n')"
+  local msg="🟢 **$me** started the **$WORLD** server."
+  [ -n "$code" ] && msg="$msg
+Join code: **\`$code\`**"
+  [ -n "$pw" ] && msg="$msg
+Password: ||\`$pw\`||"
+  [ -z "$code" ] && msg="$msg
+Join through Steam (friends list → Join game)."
+  discord_post "$msg"
+  ok "Posted to Discord${code:+ (join code $code)}${pw:+, password hidden as a spoiler}."
+}
+
 # ---------- main ----------
 CMD="${1:-status}"; [ $# -gt 0 ] && shift
-for a in "$@"; do
+OPT_CODE=""; OPT_PASSWORD=""; ARG1=""
+if [ "$CMD" = webhook ] && [ $# -gt 0 ]; then ARG1="$1"; shift; fi
+while [ $# -gt 0 ]; do
+  a="$1"; shift
   case "$a" in
+    --code) OPT_CODE="${1:-}"; [ $# -gt 0 ] && shift ;;
+    --password) OPT_PASSWORD="${1:-}"; [ $# -gt 0 ] && shift ;;
     --yes|-y) OPT_YES=1 ;;
     --force) OPT_FORCE=1 ;;
     --keep-lock) OPT_KEEP=1 ;;
     *) fail "Unknown option: $a" ;;
   esac
 done
+unset a
 
 case "$CMD" in
   status)  cmd_status ;;
@@ -635,6 +710,8 @@ case "$CMD" in
   release) cmd_release ;;
   doctor|setup) cmd_doctor ;;
   resync)  cmd_resync ;;
-  -h|--help|help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) fail "Unknown command: $CMD (available: status, load, save, release, doctor, resync)" ;;
+  announce) cmd_announce ;;
+  webhook) cmd_webhook ;;
+  -h|--help|help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) fail "Unknown command: $CMD (available: status, load, save, release, announce, doctor, resync, webhook)" ;;
 esac

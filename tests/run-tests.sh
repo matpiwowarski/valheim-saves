@@ -192,6 +192,18 @@ run Mateusz resync; check "second resync is a no-op" 0 "Nothing to do"
 run Mateusz load;   check "load works after resync" 0 "Lock taken"
 run Mateusz release; check "release after resync" 0 "released"
 
+# Discord announce straight from the host's computer (dry run: nothing is sent)
+export VALHEIM_DISCORD_DRY_RUN=1
+run Mateusz announce --code 123456; check "announce without webhook explains how to set it" 1 "webhook"
+run Mateusz webhook https://example.com/hook; check "invalid webhook URL rejected" 1 "doesn't look like"
+run Mateusz webhook https://discord.com/api/webhooks/123/abc_DEF-1; check "webhook saved locally" 0 "never uploaded"
+assert "webhook URL is not in any tracked file" test -z "$(git -C "$T/Mateusz" status --porcelain)"
+run Mateusz load;   check "load before announce" 0
+run Mateusz announce --code 654321 --password 'se"cret pw'; check "announce posts join code" 0 "654321"
+check "password sent as a spoiler" 0 '||'
+run Mateusz release; check "release after announce" 0 "released"
+unset VALHEIM_DISCORD_DRY_RUN
+
 # dirty repo is refused
 rm -f "$T/Roman/.git/hooks/pre-push"; echo junk > "$T/Roman/stray.txt"
 run Roman load;    check "uncommitted changes are refused" 1 "uncommitted"

@@ -4,4 +4,4 @@ All rules and procedures for this repo live in AGENTS.md, shared by every AI age
 
 @AGENTS.md
 
-Claude Code extras: the slash commands `/load`, `/save`, `/status`, `/release` and `/setup` in `.claude/commands/` run the matching procedures from AGENTS.md.
+Claude Code extras: the slash commands `/load`, `/save`, `/status`, `/release`, `/announce` and `/setup` in `.claude/commands/` run the matching procedures from AGENTS.md.

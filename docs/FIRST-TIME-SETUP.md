@@ -60,10 +60,20 @@ Always ask for the nickname; don't invent one.
 
 `./saver doctor` checks this with a dry-run upload. "no write access" means the collaborator invite hasn't been sent or accepted yet (step 2).
 
-## 8. Valheim
+## 8. Discord (optional, for posting the join code)
+
+So the host can post the join code and password to the group's Discord, each player stores the Discord webhook URL once on their own computer. The URL comes from the repo owner **privately** (e.g. a direct message); it must never be put in the repo.
+
+```
+./saver webhook <url>          # Windows: .\saver.cmd webhook <url>
+```
+
+It is saved only in this computer's `.git/config`. Check with `./saver webhook`.
+
+## 9. Valheim
 
 The game folder appears after Valheim has been started once. Make sure the world is stored locally, not in Steam Cloud (see AGENTS.md).
 
-## 9. Done
+## 10. Done
 
 `./saver doctor` → "Ready to play". Tell the user they can now just say "I want to play" (load) and "I'm done" (save).
