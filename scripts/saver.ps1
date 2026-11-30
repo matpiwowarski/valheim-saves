@@ -141,7 +141,24 @@ function Backup-Local {
 # ---------- git ----------
 function Require-Tools {
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail "git is missing. Install Git for Windows: https://git-scm.com/download/win" }
+  # A save is several MB in one push; git's default HTTP buffer (1 MB) makes GitHub answer HTTP 400.
+  if (-not (GitOut config --local --get http.postBuffer)) { & git config --local http.postBuffer 524288000 }
 }
+
+$script:GitErr = ""
+function Run-Git { $o = & git @args 2>&1 | Out-String; $script:GitRc = $LASTEXITCODE; return $o }
+function Git-ErrHint {
+  $e = $script:GitErr
+  if ($e -match 'could not read Username|Authentication failed|403|denied|not found') {
+    $h = "GitHub login problem or no write access (the repo owner must add you as a collaborator). Ask the agent to help you sign in."
+  } elseif ($e -match 'HTTP [45]\d\d|RPC failed|unexpected disconnect|hung up|early EOF|send-pack') {
+    $h = "GitHub rejected or dropped the upload (network/HTTP error). Just try again in a moment."
+  } else { $h = "Check your internet connection and try again." }
+  $tail = ($e -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 4 | ForEach-Object { "    $_" }) -join "`n"
+  return "$h`nGit said:`n$tail"
+}
+function In-Rebase { (Test-Path (GitOut rev-parse --git-path rebase-merge)) -or (Test-Path (GitOut rev-parse --git-path rebase-apply)) }
+function Ahead-Count { $n = GitOut rev-list --count "@{u}..HEAD"; if ($n) { [int]$n } else { 0 } }
 
 function Require-Clean {
   $d = GitOut status --porcelain
@@ -150,18 +167,41 @@ function Require-Clean {
 
 function Git-Pull {
   Info "↓ Fetching the latest state from GitHub..."
-  & git pull --rebase --quiet
-  if ($LASTEXITCODE -ne 0) { Fail "git pull failed. Check your internet connection / conflicts (git status)." }
+  $out = Run-Git pull --rebase --quiet
+  if ($script:GitRc -ne 0) {
+    if (In-Rebase) {
+      & git rebase --abort *> $null
+      Fail "Your not-yet-uploaded changes conflict with newer changes on GitHub. Nothing was changed. Show 'status' and 'git log --oneline -5 --all' to the agent."
+    }
+    $script:GitErr = $out
+    Fail "Could not download from GitHub. $(Git-ErrHint)"
+  }
 }
 
+# Push. Returns 0 on success, 1 on a real conflict, 3 on any other error (network, HTTP, login).
 function Git-Push {
-  & git push --quiet 2>$null
-  if ($LASTEXITCODE -eq 0) { return $true }
+  $out = Run-Git push --quiet
+  if ($script:GitRc -eq 0) { return 0 }
+  if ($out -notmatch 'fetch first|non-fast-forward|failed to update ref|cannot lock ref|stale info') { $script:GitErr = $out; return 3 }
   Info "Someone pushed in the meantime, syncing..."
-  & git pull --rebase --quiet *> $null
-  if ($LASTEXITCODE -ne 0) { & git rebase --abort 2>$null; return $false }
-  & git push --quiet
-  return ($LASTEXITCODE -eq 0)
+  $out = Run-Git pull --rebase --quiet
+  if ($script:GitRc -ne 0) {
+    if (In-Rebase) { & git rebase --abort *> $null; return 1 }
+    $script:GitErr = $out; return 3
+  }
+  $out = Run-Git push --quiet
+  if ($script:GitRc -eq 0) { return 0 }
+  $script:GitErr = $out; return 3
+}
+
+# Upload commits left over from an earlier failed push.
+function Push-Pending {
+  if ((Ahead-Count) -eq 0) { return }
+  Info "↑ Uploading changes that didn't make it to GitHub last time..."
+  $rc = Git-Push
+  if ($rc -eq 0) { Ok "Earlier changes uploaded."; return }
+  if ($rc -eq 1) { Fail "Your earlier unsent changes conflict with newer changes on GitHub. Show 'status' to the agent." }
+  Fail "Upload failed (not a conflict). $(Git-ErrHint)"
 }
 
 function Git-Commit($msg) {
@@ -258,9 +298,11 @@ function Cmd-Load {
     [IO.File]::WriteAllText($LockFile, $lock, $Utf8)
     & git add HOST.lock
     if (-not (Git-Commit "🔒 $me is hosting $World")) { Fail "Could not commit the lock." }
-    if (-not (Git-Push)) {
-      & git reset --hard --quiet "@{u}"
-      Fail "Someone else just took the world: $(Lock-Describe). Nothing was changed." 2
+    $prc = Git-Push
+    if ($prc -ne 0) {
+      & git reset --hard --quiet HEAD~1   # drop only our unsent lock commit
+      if ($prc -eq 1) { & git pull --rebase --quiet *> $null; Fail "Someone else just took the world: $(Lock-Describe). Nothing was changed." 2 }
+      Fail "Could not take the lock: upload to GitHub failed (not a conflict). Nothing was changed. $(Git-ErrHint)"
     }
     Ok "Lock taken: you ($me) are the host."
   } else { Info "You already hold the lock." }
@@ -324,7 +366,12 @@ function Cmd-Save {
   if ($release -and (Test-Path $LockFile)) { & git rm --quiet HOST.lock | Out-Null }
 
   & git diff --cached --quiet
-  if ($LASTEXITCODE -eq 0) { Ok "Nothing to push."; return }
+  if ($LASTEXITCODE -eq 0) {
+    if ((Ahead-Count) -eq 0) { Ok "Nothing to push."; return }
+    Push-Pending
+    [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
+    return
+  }
 
   if ($rel -ne "same") {
     $mb = [math]::Round(((Get-ChildItem -File -Recurse $RepoW | Measure-Object Length -Sum).Sum) / 1MB, 1)
@@ -333,7 +380,9 @@ function Cmd-Save {
   } else { $msg = "🔓 $me stopped hosting $World (world unchanged)" }
   if (-not (Git-Commit $msg)) { Fail "Commit failed." }
   Info "↑ Uploading to GitHub..."
-  if (-not (Git-Push)) { Fail "Push failed (conflict). Your commit is still local; do NOT delete the folder. Run status and show the output to the agent." }
+  $prc = Git-Push
+  if ($prc -eq 1) { Fail "Upload failed: someone else changed the world on GitHub at the same time (conflict). Your save is kept locally; do NOT delete the folder. Show 'status' to the agent." }
+  if ($prc -ne 0) { Fail "Upload failed (not a conflict). Your save is kept safely in a local commit; run 'save' again to retry the upload.`n$(Git-ErrHint)" }
   [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
   if ($rel -ne "same") { Ok "World saved to the repo (save #$(Save-No $RepoW))." }
   if ($release) { Ok "Lock released, others can load the world now." } else { Ok "You still hold the lock." }
@@ -344,7 +393,7 @@ function Cmd-Release {
   $me = Get-Nick
   Require-Clean
   Git-Pull
-  if (-not (Test-Path $LockFile)) { Ok "Nobody holds the lock."; return }
+  if (-not (Test-Path $LockFile)) { Push-Pending; Ok "Nobody holds the lock."; return }
   $holder = Lock-Get host
   if ($holder -ne $me -and -not $OptForce) { Fail "The lock is held by $holder, not you. Only release it if you know they are not playing: --force" 2 }
   if ($holder -eq $me -and (Local-HasWorld) -and (Repo-HasWorld) -and (Local-VsRepo) -eq "newer") {
@@ -353,7 +402,9 @@ function Cmd-Release {
   }
   & git rm --quiet HOST.lock | Out-Null
   if (-not (Git-Commit "🔓 Lock released by $me (no save)")) { Fail "Commit failed." }
-  if (-not (Git-Push)) { Fail "Push failed." }
+  $prc = Git-Push
+  if ($prc -eq 1) { Fail "Upload failed: conflict with newer changes on GitHub. Show 'status' to the agent." }
+  if ($prc -ne 0) { Fail "Upload failed (not a conflict). Run 'release' again to retry. $(Git-ErrHint)" }
   Ok "Lock released."
 }
 

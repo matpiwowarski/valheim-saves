@@ -197,7 +197,32 @@ backup_local() {
 require_tools() {
   command -v git >/dev/null || fail "git is missing. Install it (macOS: xcode-select --install, Windows: git-scm.com)."
   command -v diff >/dev/null || fail "'diff' is missing (it ships with macOS and Git for Windows)."
+  configure_git
 }
+
+# Repo-local git settings that make uploading a world reliable.
+configure_git() {
+  # A save is several MB in one push; git's default HTTP buffer (1 MB) makes GitHub answer HTTP 400.
+  [ -n "$(git config --local --get http.postBuffer 2>/dev/null)" ] || git config --local http.postBuffer 524288000
+}
+
+GIT_ERR=""
+# Human-readable hint for the last git network/HTTP error in $GIT_ERR.
+git_err_hint() {
+  local hint
+  if printf '%s' "$GIT_ERR" | grep -qiE 'could not read Username|Authentication failed|403|denied|not found'; then
+    hint="GitHub login problem or no write access (the repo owner must add you as a collaborator). Ask the agent to help you sign in."
+  elif printf '%s' "$GIT_ERR" | grep -qiE 'HTTP 4[0-9][0-9]|HTTP 5[0-9][0-9]|RPC failed|unexpected disconnect|hung up|early EOF|send-pack'; then
+    hint="GitHub rejected or dropped the upload (network/HTTP error). Just try again in a moment."
+  else
+    hint="Check your internet connection and try again."
+  fi
+  printf '%s\nGit said:\n%s' "$hint" "$(printf '%s\n' "$GIT_ERR" | grep -v '^\s*$' | tail -4 | sed 's/^/    /')"
+}
+
+in_rebase() { [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; }
+
+ahead_count() { git rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0; }
 
 require_clean() {
   local dirty
@@ -209,18 +234,42 @@ Show them to the agent or undo them: git stash / git checkout -- ."
 
 git_pull() {
   info "↓ Fetching the latest state from GitHub..."
-  git pull --rebase --quiet || fail "git pull failed. Check your internet connection / conflicts (git status)."
+  local out
+  if ! out="$(git pull --rebase --quiet 2>&1)"; then
+    if in_rebase; then
+      git rebase --abort >/dev/null 2>&1
+      fail "Your not-yet-uploaded changes conflict with newer changes on GitHub. Nothing was changed. Show './saver status' and 'git log --oneline -5 --all' to the agent." 1
+    fi
+    GIT_ERR="$out"
+    fail "Could not download from GitHub. $(git_err_hint)" 1
+  fi
 }
 
-# Push; on rejection, rebase once and retry. Returns 1 on conflict.
+# Push. Returns 0 on success, 1 on a real conflict (someone else changed the same thing),
+# 3 on any other error (network, HTTP, login); the git output is then in $GIT_ERR.
 git_push() {
-  git push --quiet 2>/dev/null && return 0
-  info "Someone pushed in the meantime, syncing..."
-  if ! git pull --rebase --quiet >/dev/null 2>&1; then
-    git rebase --abort 2>/dev/null
-    return 1
+  local out
+  out="$(git push --quiet 2>&1)" && return 0
+  if ! printf '%s' "$out" | grep -qE 'fetch first|non-fast-forward|failed to update ref|cannot lock ref|stale info'; then
+    GIT_ERR="$out"; return 3
   fi
-  git push --quiet
+  info "Someone pushed in the meantime, syncing..."
+  if ! out="$(git pull --rebase --quiet 2>&1)"; then
+    if in_rebase; then git rebase --abort >/dev/null 2>&1; return 1; fi
+    GIT_ERR="$out"; return 3
+  fi
+  out="$(git push --quiet 2>&1)" && return 0
+  GIT_ERR="$out"; return 3
+}
+
+# Upload commits left over from an earlier failed push.
+push_pending() {
+  [ "$(ahead_count)" != 0 ] || return 0
+  info "↑ Uploading changes that didn't make it to GitHub last time..."
+  git_push; local rc=$?
+  [ $rc = 0 ] && { ok "Earlier changes uploaded."; return 0; }
+  [ $rc = 1 ] && fail "Your earlier unsent changes conflict with newer changes on GitHub. Show './saver status' to the agent." 1
+  fail "Upload failed (not a conflict). $(git_err_hint)" 1
 }
 
 # ---------- host lock ----------
@@ -328,9 +377,11 @@ Ask them to run ./saver save. If you are sure they are not playing, use --force.
     printf 'host=%s\nsince=%s\nmachine=%s\n' "$me" "$(now_iso)" "$(hostname 2>/dev/null || echo ?)" > "$LOCK_FILE"
     git add "$LOCK_FILE"
     git commit --quiet -m "🔒 $me is hosting $WORLD" || fail "Could not commit the lock."
-    if ! git_push; then
-      git reset --hard --quiet "@{u}"
-      fail "Someone else just took the world: $(lock_describe). Nothing was changed." 2
+    git_push; local prc=$?
+    if [ $prc != 0 ]; then
+      git reset --hard --quiet HEAD~1   # drop only our unsent lock commit
+      [ $prc = 1 ] && { git pull --rebase --quiet >/dev/null 2>&1; fail "Someone else just took the world: $(lock_describe). Nothing was changed." 2; }
+      fail "Could not take the lock: upload to GitHub failed (not a conflict). Nothing was changed. $(git_err_hint)" 1
     fi
     ok "Lock taken: you ($me) are the host."
   else
@@ -411,7 +462,9 @@ Ask the agent to set up Git LFS for them."
   if [ "$release" = 1 ] && [ -f "$LOCK_FILE" ]; then git rm --quiet "$LOCK_FILE"; fi
 
   if git diff --cached --quiet; then
-    ok "Nothing to push."
+    if [ "$(ahead_count)" = 0 ]; then ok "Nothing to push."; return 0; fi
+    push_pending
+    world_commit > "$STATE_FILE"
     return 0
   fi
 
@@ -425,8 +478,12 @@ Ask the agent to set up Git LFS for them."
   fi
   git commit --quiet -m "$msg" || fail "Commit failed."
   info "↑ Uploading to GitHub..."
-  if ! git_push; then
-    fail "Push failed (conflict). Your commit is still local; do NOT delete the folder. Run ./saver status and show the output to the agent." 1
+  git_push; local prc=$?
+  if [ $prc = 1 ]; then
+    fail "Upload failed: someone else changed the world on GitHub at the same time (conflict). Your save is kept locally; do NOT delete the folder. Show './saver status' to the agent." 1
+  elif [ $prc != 0 ]; then
+    fail "Upload failed (not a conflict). Your save is kept safely in a local commit; run './saver save' again to retry the upload.
+$(git_err_hint)" 1
   fi
   world_commit > "$STATE_FILE"
   [ "$rel" != same ] && ok "World saved to the repo (save #$(save_no "$REPO_W"))."
@@ -438,7 +495,7 @@ cmd_release() {
   local me; me="$(nick)"
   require_clean
   git_pull
-  [ -f "$LOCK_FILE" ] || { ok "Nobody holds the lock."; return 0; }
+  [ -f "$LOCK_FILE" ] || { push_pending; ok "Nobody holds the lock."; return 0; }
   local holder; holder="$(lock_holder)"
   if [ "$holder" != "$me" ] && [ "$OPT_FORCE" != 1 ]; then
     fail "The lock is held by $holder, not you. Only release it if you know they are not playing: --force" 2
@@ -449,7 +506,9 @@ cmd_release() {
   fi
   git rm --quiet "$LOCK_FILE"
   git commit --quiet -m "🔓 Lock released by $me (no save)"
-  git_push || fail "Push failed."
+  git_push; local prc=$?
+  [ $prc = 1 ] && fail "Upload failed: conflict with newer changes on GitHub. Show './saver status' to the agent." 1
+  [ $prc != 0 ] && fail "Upload failed (not a conflict). Run './saver release' again to retry. $(git_err_hint)" 1
   ok "Lock released."
 }
 

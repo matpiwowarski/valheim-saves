@@ -145,12 +145,28 @@ cat > "$T/Roman/.git/hooks/pre-push" <<HOOK
 [ -f "$T/hookdone" ] && exit 0
 touch "$T/hookdone"
 cd "$T/Mateusz" && unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE && printf 'host=Mateusz\nsince=2026-01-01T00:00:00Z\nmachine=m\n' > HOST.lock && git add HOST.lock && git commit -qm "lock M" && git push -q
-exit 1
+exit 0
 HOOK
 chmod +x "$T/Roman/.git/hooks/pre-push"
 run Roman load;    check "lock race: loser gets a clear message" 2 "just took"
 assert "loser's repo is clean after race" test -z "$(git -C "$T/Roman" status --porcelain)"
 run Roman status;  check "status flags very old lock" 0 "forgot to save"
+
+# network/HTTP error during upload (e.g. GitHub HTTP 400) is not reported as a conflict, and a re-run retries
+rm -f "$T/Roman/.git/hooks/pre-push"
+run Roman release --force --yes; check "release before network test" 0
+run Roman load; check "load before network test" 0 "Lock taken"
+play "$T/game_Roman/$W"
+printf '#!/bin/sh\necho "error: RPC failed; HTTP 400 curl 22 The requested URL returned error: 400" >&2\nexit 1\n' > "$T/Roman/.git/hooks/pre-push"
+chmod +x "$T/Roman/.git/hooks/pre-push"
+run Roman save;   check "HTTP error is reported as not a conflict" 1 "not a conflict"
+assert "save kept as a local commit" test "$(git -C "$T/Roman" rev-list --count '@{u}..HEAD')" = 1
+assert "postBuffer configured" test -n "$(git -C "$T/Roman" config --local http.postBuffer)"
+rm -f "$T/Roman/.git/hooks/pre-push"
+run Roman save;   check "re-running save uploads the pending save" 0 "uploaded"
+assert "nothing left to upload" test "$(git -C "$T/Roman" rev-list --count '@{u}..HEAD')" = 0
+run Mateusz load; check "others now get the retried save" 0 "copied"
+run Mateusz release; check "release" 0 "released"
 
 # dirty repo is refused
 rm -f "$T/Roman/.git/hooks/pre-push"; echo junk > "$T/Roman/stray.txt"
