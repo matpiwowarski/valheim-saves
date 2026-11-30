@@ -1,0 +1,72 @@
+name: discord
+
+# Posts to a Discord channel when someone takes the host lock, saves the world or releases the lock.
+# Setup (once, by the repo owner): Settings → Secrets and variables → Actions → New repository secret
+#   Name: DISCORD_WEBHOOK_URL   Value: the webhook URL from Discord (channel settings → Integrations → Webhooks).
+# Without the secret this workflow does nothing. Players don't configure anything.
+
+on:
+  push:
+    branches: [main]
+    paths: ["HOST.lock", "worlds/**"]
+  workflow_dispatch:   # "Run workflow" button: sends a test message
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - name: Post to Discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then echo "DISCORD_WEBHOOK_URL secret not set, skipping."; exit 0; fi
+
+          post() {
+            jq -n --arg c "$1" '{content: $c, username: "Valheim saver", allowed_mentions: {parse: []}}' \
+              | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK" >/dev/null
+          }
+
+          if [ "$EVENT" = workflow_dispatch ]; then
+            post "✅ Valheim saver is connected to this channel. You'll see who is hosting and when the world is saved."
+            exit 0
+          fi
+
+          # Commits in this push that touched the lock or the world, oldest first.
+          if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE" 2>/dev/null || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+            RANGE="$AFTER -1"
+          else
+            RANGE="$BEFORE..$AFTER"
+          fi
+          git log --reverse --format='%H%x09%s' $RANGE -- HOST.lock worlds | while IFS="$(printf '\t')" read -r sha subject; do
+            short="${sha:0:7}"
+            case "$subject" in
+              "🔒 "*" is hosting "*)
+                who="${subject#🔒 }"; who="${who%% is hosting *}"; world="${subject##* is hosting }"
+                msg="🔒 **$who** is now hosting **$world**. Ask them before playing." ;;
+              "💾 Save "*)
+                # 💾 Save Gayheim #15: Mateusz (2026-12-01 00:04, 8.1M) + 🔓
+                rest="${subject#💾 Save }"; world="${rest%% *}"
+                num="$(printf '%s' "$rest" | sed -n 's/^[^#]*#\([0-9]*\).*/\1/p')"
+                who="$(printf '%s' "$rest" | sed -n 's/^[^:]*: \(.*\) (.*/\1/p')"
+                msg="💾 **$who** saved **$world** (save #$num)."
+                case "$subject" in *"🔓"*) msg="$msg The world is free to play." ;; *) msg="$msg They're still hosting." ;; esac ;;
+              "🔓 "*)
+                msg="🔓 $subject. The world is free to play." ;;
+              History\ compacted*)
+                msg="🧹 The repo history was compacted. Everyone: run \`./saver resync\` once (or ask your AI agent)." ;;
+              *)
+                msg="📝 $subject" ;;
+            esac
+            post "$msg ([${short}](${REPO_URL}/commit/${sha}))"
+            sleep 1
+          done

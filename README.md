@@ -125,6 +125,10 @@ Valheim's own `Gayheim_backup_auto-*` folders next to it are not synced. A diffe
 
 The world is split into small chunk files (a few MB in total), so it lives in plain git without Git LFS. Only changed chunks are stored on each save, so the repo grows slowly. The script refuses to upload any single file over 95 MB (GitHub's limit is 100 MB); if that ever happens, ask the agent to set up Git LFS.
 
+## Discord notifications
+
+A GitHub Action (`.github/workflows/discord.yml`) posts to the group's Discord channel when someone starts hosting, saves the world or releases the lock. Players don't set anything up. The webhook URL is stored only as the repo secret `DISCORD_WEBHOOK_URL` (never in the code, since the repo is public). To test it: Actions → discord → Run workflow.
+
 ## When the repo gets big
 
 `status` and `doctor` warn when the history passes 750 MB. The owner then compacts it (one commit with the current world; the old history is kept as an archive) and everyone runs `./saver resync` once. Details: [docs/COMPACT-HISTORY.md](docs/COMPACT-HISTORY.md).
@@ -152,4 +156,5 @@ CLAUDE.md, GEMINI.md, .kiro/, .cursor/, .agent/, .github/copilot-instructions.md
                    tiny pointers to AGENTS.md for each agent
 .claude/commands/  Claude Code slash commands /load, /save, /status, /release, /setup
 tests/             end-to-end tests of the scripts
+.github/workflows/ tests on every script change; Discord notifications
 ```
