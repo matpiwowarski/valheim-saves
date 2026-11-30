@@ -33,7 +33,7 @@ Exit codes:
 | code | meaning | what you do |
 |---|---|---|
 | 0 | OK | summarize briefly |
-| 1 | error | read the message, diagnose (git status, log), explain and suggest a fix |
+| 1 | error | read the message, diagnose (git status, log), explain and suggest a fix. "Upload failed (not a conflict)" means the save is committed locally: simply re-run the same command to retry |
 | 2 | someone else holds the lock | say who and since when; **never** use `--force` without the user's explicit consent |
 | 3 | confirmation needed | explain the warning and ask the user; only after a clear "yes" re-run with `--yes` |
 | 4 | the game is running | ask them to close Valheim (the world is written on exit) and retry |
@@ -54,6 +54,7 @@ Check in order and help fix:
 - `git --version` (macOS: `xcode-select --install`; Windows: Git for Windows).
 - `git config user.name` – the nickname shown in the lock. If empty, ask the player for a nickname and set `git config --global user.name "<nick>"` (and `user.email` if missing).
 - Can the repo talk to GitHub: `git fetch`. If it asks for a login, help them sign in (the repo is public, so cloning works without an account, but pushing saves requires being added as a collaborator by the owner).
+- `git config --local http.postBuffer` should be `524288000` (the script sets it automatically on first run; without it GitHub answers multi-MB uploads with HTTP 400).
 - Does the game folder (`worlds_local`) exist? If not, the player needs to launch Valheim once.
 
 ## Note on Steam Cloud

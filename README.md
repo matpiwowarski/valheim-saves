@@ -76,6 +76,8 @@ Optional agent: install [Claude Code](https://claude.com/claude-code), go to the
 2. **Play:** Valheim → Start Game → pick **Gayheim** → tick **Start server** (set a password if you like) → Start. Friends join through Steam (Join game / friends list) or with the join code if crossplay is on.
 3. **After playing:** quit to the main menu or close the game (that's when the world is written to disk), then `/save` (or `./saver save`).
 
+Upload failed (no internet, GitHub hiccup)? Your save is kept in a local commit; just run `/save` again and it gets uploaded. A real conflict (someone else saved at the same time) is reported separately and nothing is overwritten.
+
 Forgot to save and someone else wants to play? Save as soon as you can; until then the lock stays on you.
 
 Played without loading first (e.g. you copied the world by hand)? Just run `/save` anyway. The script notices there was no lock, shows your save number next to the repo's and asks you to confirm before uploading.

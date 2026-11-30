@@ -16,4 +16,7 @@ Arguments: $ARGUMENTS (e.g. "keep" or `--keep-lock` = save, but keep hosting).
      - "Someone saved the world after you loaded it": uploading would replace that person's progress. Suggest checking with them first.
      - "OLDER than the repo": the local copy is stale; usually the answer is no (then suggest `/load` to get the latest world).
    - 4: ask them to quit the game and retry.
-   - 1: diagnose as described in CLAUDE.md. If the push failed, the commit is still local: delete nothing, check `git status` and `git log --oneline -5 --all`, then try `git pull --rebase` + `git push` (never force). A conflict on `worlds/*.db` means stop and ask.
+   - 1: read the message.
+     - "Upload failed (not a conflict)": the save is safely committed locally. Just run `./saver save` again; it uploads the pending save. If it keeps failing with HTTP 400 / RPC failed, check `git config --local http.postBuffer` (the script sets 524288000 automatically) and the internet connection. Login/403 errors: help the user sign in to GitHub or ask the owner for collaborator access.
+     - "conflict": someone else changed the world at the same time. Delete nothing; follow the conflict rule in CLAUDE.md (never force-push).
+     - anything else: diagnose as described in CLAUDE.md.
