@@ -34,7 +34,7 @@ mkdir -p config
 cp "$TMP/pub.pem" config/announce-public.pem
 # Same public key as XML for Windows PowerShell 5.1 (.NET Framework can't read PEM).
 MOD_HEX="$(openssl rsa -pubin -in "$TMP/pub.pem" -modulus -noout | sed 's/^Modulus=//')"
-MOD_B64="$(printf '%s' "$MOD_HEX" | perl -ne 'print pack("H*", $_)' | openssl base64 -A)"
+MOD_B64="$(printf '%s' "$MOD_HEX" | perl -ne 'chomp; print pack("H*", $_)' | openssl base64 -A)"
 EXP_DEC="$(openssl rsa -pubin -in "$TMP/pub.pem" -text -noout 2>/dev/null | sed -n 's/^Exponent: \([0-9]*\).*/\1/p')"
 EXP_B64="$(perl -e 'my $e=shift; my $h=sprintf("%x",$e); $h="0$h" if length($h)%2; print pack("H*",$h)' "$EXP_DEC" | openssl base64 -A)"
 printf '<RSAKeyValue><Modulus>%s</Modulus><Exponent>%s</Exponent></RSAKeyValue>\n' "$MOD_B64" "$EXP_B64" > config/announce-public.xml

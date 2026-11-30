@@ -198,7 +198,7 @@ run Mateusz announce --code 123456; check "announce before owner setup explains 
 K="$T/keys"; mkdir -p "$K" "$T/Mateusz/config"
 openssl genrsa -out "$K/key.pem" 2048 2>/dev/null
 openssl rsa -in "$K/key.pem" -pubout -out "$T/Mateusz/config/announce-public.pem" 2>/dev/null
-MOD_B64="$(openssl rsa -pubin -in "$T/Mateusz/config/announce-public.pem" -modulus -noout | sed 's/^Modulus=//' | perl -ne 'print pack("H*", $_)' | openssl base64 -A)"
+MOD_B64="$(openssl rsa -pubin -in "$T/Mateusz/config/announce-public.pem" -modulus -noout | sed 's/^Modulus=//' | perl -ne 'chomp; print pack("H*", $_)' | openssl base64 -A)"
 printf '<RSAKeyValue><Modulus>%s</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>\n' "$MOD_B64" > "$T/Mateusz/config/announce-public.xml"
 run Mateusz announce --code 654321 --password 'se"cret pw'; check "announce encrypts the payload" 0 "Encrypted"
 CIPHER="$(printf '%s' "$OUT" | sed -n 's/^DRY RUN, encrypted payload: //p' | tr -d '\r')"
