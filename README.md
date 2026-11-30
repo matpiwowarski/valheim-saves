@@ -125,6 +125,12 @@ Valheim's own `Gayheim_backup_auto-*` folders next to it are not synced. A diffe
 
 The world is split into small chunk files (a few MB in total), so it lives in plain git without Git LFS. Only changed chunks are stored on each save, so the repo grows slowly. The script refuses to upload any single file over 95 MB (GitHub's limit is 100 MB); if that ever happens, ask the agent to set up Git LFS.
 
+## When the repo gets big
+
+`status` and `doctor` warn when the history passes 750 MB. The owner then compacts it (one commit with the current world; the old history is kept as an archive) and everyone runs `./saver resync` once. Details: [docs/COMPACT-HISTORY.md](docs/COMPACT-HISTORY.md).
+
+Characters (`.fch` files) are not synced: everyone keeps their own character on their own computer, as in any Valheim game.
+
 ## Tests
 
 `tests/run-tests.sh` (bash) and `tests/run-tests.sh ps` (PowerShell) run the scripts end-to-end against a throwaway repo and fake game folders; they never touch your real world. GitHub Actions runs both on Linux, macOS and Windows after every change to the scripts.
@@ -137,9 +143,11 @@ HOST.lock          host lock (only exists while someone is playing)
 saver, saver.cmd   shortcuts to the scripts
 scripts/saver.sh   script for macOS/Linux/Git Bash
 scripts/saver.ps1  script for Windows PowerShell
+scripts/compact-history.sh  owner-only history compaction
 saver.conf         world name
 AGENTS.md          rules and procedures for any AI agent
 docs/FIRST-TIME-SETUP.md  step-by-step setup guide (git, GitHub sign-in, access)
+docs/COMPACT-HISTORY.md   what to do when the repo gets big
 CLAUDE.md, GEMINI.md, .kiro/, .cursor/, .agent/, .github/copilot-instructions.md
                    tiny pointers to AGENTS.md for each agent
 .claude/commands/  Claude Code slash commands /load, /save, /status, /release, /setup

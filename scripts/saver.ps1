@@ -2,7 +2,7 @@
 # The world is a folder: worlds_local\<WORLD>\ (*.chunk + _main.<N>.chunks/.db2/.fwl2/.ok).
 #
 # Usage:  .\saver.cmd <command> [options]     (or: powershell -ExecutionPolicy Bypass -File scripts\saver.ps1 <command>)
-#   status | load | save | release | doctor
+#   status | load | save | release | doctor | resync
 # Options: --yes, --force, --keep-lock
 # Exit codes: 0 OK, 1 error, 2 lock held by someone else, 3 confirmation needed, 4 game running
 
@@ -165,8 +165,28 @@ function Require-Clean {
   if ($d) { Fail "The repo has uncommitted changes, so I'm not touching anything:`n$d`nShow them to the agent or undo them: git stash" }
 }
 
+function Repo-SizeMB {
+  $kb = 0
+  foreach ($l in (& git count-objects -v 2>$null)) { if ($l -match '^size(-pack)?:\s*(\d+)') { $kb += [int64]$Matches[2] } }
+  return [int]($kb / 1024)
+}
+$RepoWarnMB = if ($env:VALHEIM_REPO_WARN_MB) { [int]$env:VALHEIM_REPO_WARN_MB } else { 750 }
+function Size-Warning {
+  $mb = Repo-SizeMB
+  if ($mb -ge $RepoWarnMB) { Warn "The repo history is $mb MB (warning level: $RepoWarnMB MB). Ask the repo owner to compact it: docs/COMPACT-HISTORY.md" }
+}
+# True when GitHub's history no longer shares a commit with ours (the owner compacted it).
+function History-Rewritten {
+  & git rev-parse --verify --quiet "@{u}" *> $null
+  if ($LASTEXITCODE -ne 0) { return $false }
+  & git merge-base HEAD "@{u}" *> $null
+  return ($LASTEXITCODE -ne 0)
+}
+
 function Git-Pull {
   Info "↓ Fetching the latest state from GitHub..."
+  $null = Run-Git fetch --quiet
+  if ($script:GitRc -eq 0 -and (History-Rewritten)) { Fail "The repo history on GitHub was compacted by the owner. Run 'resync' once, then try again." }
   $out = Run-Git pull --rebase --quiet
   if ($script:GitRc -ne 0) {
     if (In-Rebase) {
@@ -237,6 +257,8 @@ function Cmd-Status {
   Require-Tools
   & git fetch --quiet 2>$null
   if ($LASTEXITCODE -ne 0) { Warn "Could not reach GitHub (showing local state)." }
+  if (History-Rewritten) { Warn "The repo history on GitHub was compacted by the owner. Run 'resync' once." }
+  Size-Warning
   $behind = GitOut rev-list --count "HEAD..@{u}"
   if ($behind -and $behind -ne "0") {
     Warn "Your repo is $behind commit(s) behind GitHub. The lock state below comes from GitHub; run load/save to sync."
@@ -452,10 +474,38 @@ function Cmd-Doctor {
   if (Local-HasWorld) { Good "world $World is in the game folder (save #$(Save-No $LocalW))" }
   else { Note "world $World is not in the game folder yet (that's fine: 'load' puts it there)" }
   if (Test-GameRunning) { Note "Valheim is running (close it before load/save)" }
+  $mb = Repo-SizeMB
+  if ($mb -ge $RepoWarnMB) { Note "repo history is $mb MB: time to compact it (docs/COMPACT-HISTORY.md)" } else { Good "repo history size OK ($mb MB)" }
+  & git fetch --quiet 2>$null
+  if ($LASTEXITCODE -eq 0 -and (History-Rewritten)) { Bad "GitHub history was compacted" ".\saver.cmd resync" }
 
   Write-Host ""
   if (-not $script:Bad) { Ok "Ready to play. Next: .\saver.cmd load"; return }
   Fail "Some things need fixing (see ✖ above)."
+}
+
+function Cmd-Resync {
+  # After the owner compacted the history: switch this copy to GitHub's new history.
+  Require-Tools
+  Require-Clean
+  Info "↓ Fetching the latest state from GitHub..."
+  & git fetch --quiet
+  if ($LASTEXITCODE -ne 0) { Fail "Could not download from GitHub." }
+  if (-not (History-Rewritten)) { Ok "Your copy already matches GitHub's history. Nothing to do."; return }
+  $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+  & git diff --quiet HEAD "@{u}" -- worlds HOST.lock 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    Warn "Your copy has a world or lock state that differs from GitHub's (maybe a save that was never uploaded)."
+    Warn "It will be kept in a local backup branch: backup-before-resync-$stamp"
+    Confirm-Step "Switch to GitHub's new history anyway?"
+    & git branch --quiet "backup-before-resync-$stamp" HEAD
+  }
+  & git reset --hard --quiet "@{u}"
+  if ($LASTEXITCODE -ne 0) { Fail "Could not switch to the new history." }
+  & git reflog expire --expire=now --all *> $null
+  & git gc --prune=now --quiet *> $null
+  [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
+  Ok "Done: your copy now follows GitHub's compacted history."
 }
 
 switch ($Command) {
@@ -465,6 +515,7 @@ switch ($Command) {
   "release" { Cmd-Release }
   "doctor" { Cmd-Doctor }
   "setup" { Cmd-Doctor }
-  default { Fail "Unknown command: $Command (available: status, load, save, release, doctor)" }
+  "resync" { Cmd-Resync }
+  default { Fail "Unknown command: $Command (available: status, load, save, release, doctor, resync)" }
 }
 exit 0

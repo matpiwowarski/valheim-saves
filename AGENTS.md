@@ -22,6 +22,7 @@ All world handling goes through one script. Never copy world files by hand.
 | load the world and become host | `./saver load` | `.\saver.cmd load` |
 | save the world and stop hosting | `./saver save` | `.\saver.cmd save` |
 | stop hosting without saving | `./saver release` | `.\saver.cmd release` |
+| one-time fix after the owner compacted the history | `./saver resync` | `.\saver.cmd resync` |
 
 Options: `--yes` (confirm a warning), `--force` (ignore someone else's lock), `--keep-lock` (save but keep hosting). Both implementations behave identically. On Windows prefer `.\saver.cmd` from PowerShell; if your shell is Git Bash, `./saver` works too.
 
@@ -62,6 +63,12 @@ The script is non-interactive when run by an agent: instead of asking, it stops 
 ### Release ("I ended up not playing")
 `./saver release`. Exit 3 means their local world has unsaved progress: suggest saving instead. Releasing someone else's lock needs `--force` and the user's explicit confirmation that the other person isn't playing.
 
+### Resync ("history was compacted", or load/save say to run resync)
+`./saver resync`. Exit 3 means their copy has a world or lock that never reached GitHub; explain that it will be kept in a local backup branch and ask before re-running with `--yes`.
+
+### Compact the history (repo owner only, when status/doctor warn the repo is big)
+Follow [docs/COMPACT-HISTORY.md](docs/COMPACT-HISTORY.md). Run `scripts/compact-history.sh` first (preview), explain the plan, and only with the owner's explicit "yes" run it with `--yes`. Then tell them to ask the other players to resync.
+
 ### First-time setup ("set me up", or anything fails because of git/GitHub)
 Follow [docs/FIRST-TIME-SETUP.md](docs/FIRST-TIME-SETUP.md) step by step. `./saver doctor` tells you which step is missing.
 
@@ -77,12 +84,14 @@ Follow [docs/FIRST-TIME-SETUP.md](docs/FIRST-TIME-SETUP.md) step by step. `./sav
 - `.saver-state` (local) – the world commit this computer loaded last.
 - Game folder: macOS `~/Library/Application Support/IronGate/Valheim/worlds_local/Gayheim/`, Windows `%USERPROFILE%\AppData\LocalLow\IronGate\Valheim\worlds_local\Gayheim\`, Linux `~/.config/unity3d/IronGate/Valheim/worlds_local/Gayheim/`. Override with `VALHEIM_WORLDS_DIR`.
 - Valheim's own `Gayheim_backup_auto-*` folders are never synced.
+- `scripts/compact-history.sh` – owner-only history compaction (see docs/COMPACT-HISTORY.md). `status`/`doctor` warn when the history passes 750 MB.
+- Player characters (`.fch`) are not synced: each player keeps their own character locally.
 - World files are small, so they're stored in plain git (no LFS). The script sets `http.postBuffer` (without it GitHub answers multi-MB uploads with HTTP 400) and refuses files over 95 MB.
 
 ## Safety rules (most important)
 
 1. **Never overwrite a newer world without asking.** Add `--yes` or `--force` only after the user explicitly agrees in this conversation, once you've explained the consequences.
-2. Never: `git push --force`, `git reset --hard` on commits containing the world, history-rewriting rebases on `main`, deleting `worlds/`, `.backups/` or anything in the game folder.
+2. Never: `git push --force` (the only exception is `scripts/compact-history.sh --yes`, run at the owner's explicit request), `git reset --hard` on commits containing the world, history-rewriting rebases on `main`, deleting `worlds/`, `.backups/` or anything in the game folder.
 3. Don't edit `worlds/*` or `HOST.lock` by hand; that's the script's job.
 4. On a git conflict in `worlds/` don't merge files (they are binary and belong together as one save). Stop, show both versions (save number, author and time from `git log`), and ask which one to keep. Back up the losing version into `.backups/` before overwriting anything.
 5. If the repo has uncommitted changes, show them to the user first and ask what to do with them.

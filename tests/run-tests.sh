@@ -169,6 +169,29 @@ assert "nothing left to upload" test "$(git -C "$T/Roman" rev-list --count '@{u}
 run Mateusz load; check "others now get the retried save" 0 "copied"
 run Mateusz release; check "release" 0 "released"
 
+# history compaction (bash maintainer script) + resync for the other player
+if [ "$IMPL" = bash ]; then
+  out="$(cd "$T/Roman" && git pull -q 2>&1; SAVER_NO_GH=1 scripts/compact-history.sh </dev/null 2>&1)"; RC=$?; OUT="$out"
+  check "compact without --yes only shows the plan" 3 "Nothing changed"
+  out="$(cd "$T/Roman" && SAVER_NO_GH=1 scripts/compact-history.sh --yes </dev/null 2>&1)"; RC=$?; OUT="$out"
+  check "compact --yes replaces history" 0 "replaced by one commit"
+  assert "remote main now has a single commit" test "$(git -C "$T/remote.git" rev-list --count main)" = 1
+  assert "history bundle kept locally" sh -c "ls '$T/Roman/.backups/history/'*.bundle >/dev/null"
+fi
+
+if [ "$IMPL" != bash ]; then   # simulate the owner's compaction for the PowerShell run
+  git -C "$T/Roman" pull -q 2>/dev/null
+  NEWC="$(git -C "$T/Roman" commit-tree 'HEAD^{tree}' -m compacted)"
+  git -C "$T/Roman" push -q --force origin "$NEWC:main" 2>/dev/null
+  git -C "$T/Roman" reset -q --hard "$NEWC"
+fi
+run Mateusz load;   check "load after compaction asks for resync" 1 "resync"
+run Mateusz status; check "status mentions resync" 0 "resync"
+run Mateusz resync; check "resync switches to the new history" 0 "Done"
+run Mateusz resync; check "second resync is a no-op" 0 "Nothing to do"
+run Mateusz load;   check "load works after resync" 0 "Lock taken"
+run Mateusz release; check "release after resync" 0 "released"
+
 # dirty repo is refused
 rm -f "$T/Roman/.git/hooks/pre-push"; echo junk > "$T/Roman/stray.txt"
 run Roman load;    check "uncommitted changes are refused" 1 "uncommitted"

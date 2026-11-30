@@ -14,6 +14,7 @@
 #   release  [--yes] [--force]
 #                          release the host lock without saving the world
 #   doctor                 check this computer is ready (git, GitHub sign-in, write access, game folder)
+#   resync   [--yes]       one-time switch after the owner compacted the history (docs/COMPACT-HISTORY.md)
 #
 # Options:
 #   --yes        confirm warnings about possibly losing progress
@@ -233,9 +234,29 @@ $dirty
 Show them to the agent or undo them: git stash / git checkout -- ."
 }
 
+# Size of the local git history in MB (packed + loose objects).
+repo_size_mb() {
+  git count-objects -v 2>/dev/null | awk '/^size(-pack)?:/ {k+=$2} END {printf "%d", k/1024}'
+}
+REPO_WARN_MB="${VALHEIM_REPO_WARN_MB:-750}"
+size_warning() {
+  local mb; mb="$(repo_size_mb)"
+  [ "${mb:-0}" -ge "$REPO_WARN_MB" ] && warn "The repo history is ${mb} MB (warning level: ${REPO_WARN_MB} MB). Ask the repo owner to compact it: docs/COMPACT-HISTORY.md"
+  return 0
+}
+
+# True when GitHub's history no longer shares a commit with ours (the owner compacted it).
+history_rewritten() {
+  git rev-parse --verify --quiet '@{u}' >/dev/null || return 1
+  ! git merge-base HEAD '@{u}' >/dev/null 2>&1
+}
+
 git_pull() {
   info "↓ Fetching the latest state from GitHub..."
   local out
+  if out="$(git fetch --quiet 2>&1)" && history_rewritten; then
+    fail "The repo history on GitHub was compacted by the owner. Run './saver resync' once, then try again." 1
+  fi
   if ! out="$(git pull --rebase --quiet 2>&1)"; then
     if in_rebase; then
       git rebase --abort >/dev/null 2>&1
@@ -298,6 +319,8 @@ lock_describe() {
 cmd_status() {
   require_tools
   git fetch --quiet 2>/dev/null || warn "Could not reach GitHub (showing local state)."
+  history_rewritten && warn "The repo history on GitHub was compacted by the owner. Run './saver resync' once."
+  size_warning
   local behind
   behind="$(git rev-list --count HEAD..@{u} 2>/dev/null || echo 0)"
   if [ "$behind" != 0 ]; then
@@ -562,9 +585,36 @@ cmd_doctor() {
   else note "world $WORLD is not in the game folder yet (that's fine: './saver load' puts it there)"; fi
   if game_running; then note "Valheim is running (close it before load/save)"; fi
 
+  local mb; mb="$(repo_size_mb)"
+  if [ "${mb:-0}" -ge "$REPO_WARN_MB" ]; then note "repo history is ${mb} MB: time to compact it (docs/COMPACT-HISTORY.md)"
+  else good "repo history size OK (${mb} MB)"; fi
+  if git fetch --quiet 2>/dev/null && history_rewritten; then bad "GitHub history was compacted" "./saver resync"; fi
+
   echo
   if [ "$bad" = 0 ]; then ok "Ready to play. Next: ./saver load"; return 0; fi
   fail "Some things need fixing (see ✖ above)." 1
+}
+
+cmd_resync() {
+  # After the owner compacted the history: switch this copy to GitHub's new history.
+  require_tools
+  require_clean
+  info "↓ Fetching the latest state from GitHub..."
+  git fetch --quiet || fail "Could not download from GitHub."
+  if ! history_rewritten; then ok "Your copy already matches GitHub's history. Nothing to do."; return 0; fi
+  # Is there anything here that GitHub doesn't have? Compare the world and the lock with GitHub's.
+  if ! git diff --quiet HEAD '@{u}' -- worlds HOST.lock 2>/dev/null; then
+    local b; b="backup-before-resync-$(stamp)"
+    warn "Your copy has a world or lock state that differs from GitHub's (maybe a save that was never uploaded)."
+    warn "It will be kept in a local backup branch: $b"
+    confirm "Switch to GitHub's new history anyway?"
+    git branch --quiet "$b" HEAD
+  fi
+  git reset --hard --quiet '@{u}' || fail "Could not switch to the new history."
+  git reflog expire --expire=now --all >/dev/null 2>&1
+  git gc --prune=now --quiet >/dev/null 2>&1
+  world_commit > "$STATE_FILE"
+  ok "Done: your copy now follows GitHub's compacted history."
 }
 
 # ---------- main ----------
@@ -584,6 +634,7 @@ case "$CMD" in
   save)    cmd_save ;;
   release) cmd_release ;;
   doctor|setup) cmd_doctor ;;
-  -h|--help|help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) fail "Unknown command: $CMD (available: status, load, save, release, doctor)" ;;
+  resync)  cmd_resync ;;
+  -h|--help|help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) fail "Unknown command: $CMD (available: status, load, save, release, doctor, resync)" ;;
 esac
