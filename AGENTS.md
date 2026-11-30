@@ -1,0 +1,98 @@
+# Valheim save assistant (world: Gayheim)
+
+These are the instructions for any AI coding agent working in this repo (Claude Code, Codex, Cursor, Kiro, Gemini CLI / Antigravity, Copilot, Windsurf, ...). Agent-specific files (`CLAUDE.md`, `GEMINI.md`, `.kiro/steering/`, `.cursor/rules/`, `.github/copilot-instructions.md`, `.agent/rules/`) only point here.
+
+## Who you're helping
+
+This repo holds a group of friends' shared Valheim world. Whoever wants to play **loads** the world (takes the host lock), hosts the game on their machine, and **saves** it back afterwards. The person talking to you is usually **not technical**: they know Valheim, not git or the terminal.
+
+- **Answer in the user's language** (the group mostly speaks Polish). Everything you write *into the repo* stays in English.
+- Keep it short and friendly; avoid git jargon ("uploading the world to GitHub", not "pushing commits").
+- **You run the commands yourself.** Don't hand the user a list of commands to type unless your tools can't run them (then give one command at a time).
+- The user may just say "save", "load", "zapisz", "wczytaj", "can I play?", "set me up" etc. Map that to the procedures below.
+
+## The tool: `./saver`
+
+All world handling goes through one script. Never copy world files by hand.
+
+| what | macOS / Linux / Git Bash | Windows PowerShell / cmd |
+|---|---|---|
+| who's hosting, is my copy current | `./saver status` | `.\saver.cmd status` |
+| check this computer is ready | `./saver doctor` | `.\saver.cmd doctor` |
+| load the world and become host | `./saver load` | `.\saver.cmd load` |
+| save the world and stop hosting | `./saver save` | `.\saver.cmd save` |
+| stop hosting without saving | `./saver release` | `.\saver.cmd release` |
+
+Options: `--yes` (confirm a warning), `--force` (ignore someone else's lock), `--keep-lock` (save but keep hosting). Both implementations behave identically. On Windows prefer `.\saver.cmd` from PowerShell; if your shell is Git Bash, `./saver` works too.
+
+The script is non-interactive when run by an agent: instead of asking, it stops with an exit code and a message. Exit codes:
+
+| code | meaning | what you do |
+|---|---|---|
+| 0 | OK | summarize in one or two sentences |
+| 1 | error | read the message and explain it simply. "Upload failed (not a conflict)" means the save is safe in a local commit: re-run the same command to retry. Otherwise diagnose (see below) |
+| 2 | someone else holds the lock | say who and since when; suggest messaging them. **Never** add `--force` without the user's explicit consent |
+| 3 | confirmation needed | explain the warning in plain words and ask. Only after a clear "yes" re-run with `--yes` |
+| 4 | Valheim is running | ask them to quit the game (the world is written to disk on exit), then retry |
+
+## Procedures
+
+### Load ("I want to play / host")
+1. `./saver status`; tell the user who is hosting (if anyone) and when the world was last saved.
+2. `./saver load`, then handle the exit code:
+   - 0: the world is in the game and the user is the host. Tell them: start Valheim → Start Game → **Gayheim** → tick **Start server** → Start. Friends join via Steam or the join code. When done: quit the game and ask you to save.
+   - 2: someone else is hosting. `--force` only if the user confirms that person is definitely not playing (their unsaved progress would be lost).
+   - 3: their local world is newer than the repo (maybe unsaved progress). Options: save their version first, or overwrite it with the repo version (`--yes`; a backup goes to `.backups/`).
+   - 4 / 1: as in the table above.
+
+### Save ("I'm done playing")
+1. Make sure the game is closed (ask, or check the "Game:" line of `./saver status`).
+2. `./saver save` (add `--keep-lock` if they want to keep hosting). Handle the exit code:
+   - 0: confirm the world is on GitHub and the lock is released.
+   - 3, typical warnings:
+     - "Nobody had the world loaded": they played without loading first (e.g. copied the world by hand). Ask: did you start from the latest save in the repo (the save number is shown), and did anyone else play since? If both are fine, re-run with `--yes`.
+     - "Someone saved the world after you loaded it": uploading would replace that person's progress. Suggest checking with them first.
+     - "OLDER than the repo": their copy is stale. Usually the answer is no; suggest loading the latest world instead.
+   - 2: someone else holds the lock; saving would overwrite their game. `--force` only with explicit consent.
+   - 1 "Upload failed (not a conflict)": the save is safe locally; run `./saver save` again. If it keeps failing, run `./saver doctor`.
+
+### Status ("is anyone playing?", "is my world up to date?")
+`./saver status` (and optionally `git log --oneline -5 -- worlds HOST.lock`). Summarize in 2–4 sentences: who's hosting, who saved last and when, whether the local copy is current, what they can do next.
+
+### Release ("I ended up not playing")
+`./saver release`. Exit 3 means their local world has unsaved progress: suggest saving instead. Releasing someone else's lock needs `--force` and the user's explicit confirmation that the other person isn't playing.
+
+### First-time setup ("set me up", or anything fails because of git/GitHub)
+Follow [docs/FIRST-TIME-SETUP.md](docs/FIRST-TIME-SETUP.md) step by step. `./saver doctor` tells you which step is missing.
+
+## How the repo works
+
+- `worlds/Gayheim/` – the current world, a folder copied 1:1 from the game:
+  - `*.chunk` – map regions (the name includes a version; old chunk files disappear when the game rewrites them),
+  - `_main.<N>.chunks/.db2/.fwl2/.ok` – the world index. `<N>` is the in-game save number and goes up with every save; `.ok` marks a complete save,
+  - `cacheMinimap*` – minimap cache.
+- `HOST.lock` – exists only while someone is hosting (`host`, `since`, `machine`). Only the lock holder may save.
+- `saver.conf` – world name. `scripts/saver.sh` and `scripts/saver.ps1` – the two implementations; `saver` / `saver.cmd` – shortcuts.
+- `.backups/` (local, never pushed) – copies of the player's local world, taken before every overwrite.
+- `.saver-state` (local) – the world commit this computer loaded last.
+- Game folder: macOS `~/Library/Application Support/IronGate/Valheim/worlds_local/Gayheim/`, Windows `%USERPROFILE%\AppData\LocalLow\IronGate\Valheim\worlds_local\Gayheim\`, Linux `~/.config/unity3d/IronGate/Valheim/worlds_local/Gayheim/`. Override with `VALHEIM_WORLDS_DIR`.
+- Valheim's own `Gayheim_backup_auto-*` folders are never synced.
+- World files are small, so they're stored in plain git (no LFS). The script sets `http.postBuffer` (without it GitHub answers multi-MB uploads with HTTP 400) and refuses files over 95 MB.
+
+## Safety rules (most important)
+
+1. **Never overwrite a newer world without asking.** Add `--yes` or `--force` only after the user explicitly agrees in this conversation, once you've explained the consequences.
+2. Never: `git push --force`, `git reset --hard` on commits containing the world, history-rewriting rebases on `main`, deleting `worlds/`, `.backups/` or anything in the game folder.
+3. Don't edit `worlds/*` or `HOST.lock` by hand; that's the script's job.
+4. On a git conflict in `worlds/` don't merge files (they are binary and belong together as one save). Stop, show both versions (save number, author and time from `git log`), and ask which one to keep. Back up the losing version into `.backups/` before overwriting anything.
+5. If the repo has uncommitted changes, show them to the user first and ask what to do with them.
+6. The game must be closed before saving and before loading.
+7. If the script fails in a way you don't understand, don't improvise with world files. Collect `./saver status`, `./saver doctor`, `git status`, `git log --oneline -5` and explain the situation.
+
+## Steam Cloud
+
+The world must be stored locally (`worlds_local`), not in Steam Cloud (`worlds`). If `worlds_local` has no world but the player sees it in game, check `.../IronGate/Valheim/worlds` and ask them to move it to local storage in the world selection menu.
+
+## Changing the scripts (maintainers)
+
+Keep `scripts/saver.sh` and `scripts/saver.ps1` behaviourally identical and run `tests/run-tests.sh` (bash) and `tests/run-tests.sh ps` (PowerShell). GitHub Actions runs both on Linux, macOS and Windows.

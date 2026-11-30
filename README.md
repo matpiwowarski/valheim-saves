@@ -8,7 +8,18 @@ Instead of paying for a server, we keep the world in this repository. Whoever wa
  └────────┘           └───────────────┘          └─────────┘           └────────┘
 ```
 
-## Easiest: with the agent (Claude Code)
+## Not technical? Let an AI agent do it
+
+You don't need to know git or the terminal. Open this folder in any AI coding agent (Claude Code, Codex, Cursor, Kiro, Gemini CLI / Antigravity, GitHub Copilot, ...) and just say, in any language:
+
+- **"Set me up"** (first time only): it checks/installs git, signs you in to GitHub and verifies you can save. Before that, send your GitHub username to the repo owner so they can add you, and accept the e-mail invite.
+- **"I want to play"**: it loads the world and makes you the host.
+- **"I'm done, save the world"** (after quitting Valheim): it uploads the world and frees the lock.
+- **"Is anyone playing?"**
+
+The agent follows [AGENTS.md](AGENTS.md) and always asks before anything could overwrite someone's progress. Don't have the repo on your computer yet? Ask the agent to clone `https://github.com/matpiwowarski/valheim-saves` and follow its `docs/FIRST-TIME-SETUP.md`.
+
+## With Claude Code slash commands
 
 Run `claude` in the repo folder and type one of these commands:
 
@@ -20,13 +31,14 @@ Run `claude` in the repo folder and type one of these commands:
 | `/release` | releases the lock without saving (e.g. you ended up not playing) |
 | `/setup` | checks and configures a new computer |
 
-The agent does the `pull`/`commit`/`push` for you, reads the script's warnings and **asks you** before overwriting anything. The rules it follows are in [CLAUDE.md](CLAUDE.md). You can talk to it in Polish.
+The rules are in [AGENTS.md](AGENTS.md) (`CLAUDE.md` just points there).
 
 ## Without the agent: the script
 
 macOS / Linux (Terminal, in the repo folder):
 
 ```bash
+./saver doctor     # is this computer ready?
 ./saver status
 ./saver load
 ./saver save
@@ -35,6 +47,7 @@ macOS / Linux (Terminal, in the repo folder):
 Windows (PowerShell or cmd, in the repo folder):
 
 ```powershell
+.\saver.cmd doctor
 .\saver.cmd status
 .\saver.cmd load
 .\saver.cmd save
@@ -68,7 +81,7 @@ cd valheim-saves && ./saver status
 
 The repo is public, so anyone can clone it, but to save the world (push) the owner has to add you as a collaborator (GitHub → Settings → Collaborators). On your first save, sign in to GitHub in the window that pops up.
 
-Optional agent: install [Claude Code](https://claude.com/claude-code), go to the repo folder, type `claude`, then `/setup`.
+Then run `./saver doctor` (Windows: `.\saver.cmd doctor`): it checks git, your GitHub sign-in, write access and the game folder, and tells you how to fix anything missing. The full step-by-step guide (also used by AI agents) is [docs/FIRST-TIME-SETUP.md](docs/FIRST-TIME-SETUP.md).
 
 ## A normal game night
 
@@ -125,7 +138,10 @@ saver, saver.cmd   shortcuts to the scripts
 scripts/saver.sh   script for macOS/Linux/Git Bash
 scripts/saver.ps1  script for Windows PowerShell
 saver.conf         world name
-CLAUDE.md          rules for the agent
-.claude/commands/  the /load, /save, /status, /release and /setup commands
+AGENTS.md          rules and procedures for any AI agent
+docs/FIRST-TIME-SETUP.md  step-by-step setup guide (git, GitHub sign-in, access)
+CLAUDE.md, GEMINI.md, .kiro/, .cursor/, .agent/, .github/copilot-instructions.md
+                   tiny pointers to AGENTS.md for each agent
+.claude/commands/  Claude Code slash commands /load, /save, /status, /release, /setup
 tests/             end-to-end tests of the scripts
 ```

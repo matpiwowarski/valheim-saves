@@ -9,7 +9,10 @@
       "Bash(git diff:*)",
       "Bash(git fetch:*)",
       "Bash(git pull:*)",
-      "Bash(git config user.name)"
+      "Bash(git config user.name)",
+      "Bash(./saver doctor)",
+      "Bash(gh auth status)",
+      "Bash(git remote get-url:*)"
     ],
     "deny": [
       "Bash(git push --force:*)",

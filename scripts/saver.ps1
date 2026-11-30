@@ -2,7 +2,7 @@
 # The world is a folder: worlds_local\<WORLD>\ (*.chunk + _main.<N>.chunks/.db2/.fwl2/.ok).
 #
 # Usage:  .\saver.cmd <command> [options]     (or: powershell -ExecutionPolicy Bypass -File scripts\saver.ps1 <command>)
-#   status | load | save | release
+#   status | load | save | release | doctor
 # Options: --yes, --force, --keep-lock
 # Exit codes: 0 OK, 1 error, 2 lock held by someone else, 3 confirmation needed, 4 game running
 
@@ -408,11 +408,63 @@ function Cmd-Release {
   Ok "Lock released."
 }
 
+function Cmd-Doctor {
+  # Checks everything a player needs, in order. Exit 0 = ready to play, 1 = something to fix.
+  $script:Bad = $false
+  function Good($m) { Write-Host "✔ $m" -ForegroundColor Green }
+  function Bad($m, $fix) { Write-Host "✖ $m" -ForegroundColor Red; if ($fix) { Write-Host "    → $fix" }; $script:Bad = $true }
+  function Note($m) { Write-Host "• $m" -ForegroundColor Yellow }
+
+  if (Get-Command git -ErrorAction SilentlyContinue) { Good "git installed ($((& git --version) -replace 'git version ', ''))" }
+  else { Bad "git is not installed" "winget install --id Git.Git -e   (then open a new terminal)"; Fail "Install git first." }
+
+  if (Get-Command gh -ErrorAction SilentlyContinue) {
+    & gh auth status *> $null
+    if ($LASTEXITCODE -eq 0) { Good "GitHub CLI (gh) installed and signed in" }
+    else { Note "GitHub CLI (gh) installed but not signed in (optional; only needed if git can't log in: gh auth login, then gh auth setup-git)" }
+  } else { Note "GitHub CLI (gh) not installed (optional; helps with signing in: winget install --id GitHub.cli -e)" }
+
+  $n = if ($env:VALHEIM_NICK) { $env:VALHEIM_NICK } else { GitOut config user.name }
+  if ($n) { Good "nickname: $n" } else { Bad "no nickname set" 'git config --global user.name "YourNick"' }
+  if (-not (GitOut config user.email)) { Bad "no git e-mail set (needed for saving)" 'git config --global user.email "you@example.com" (any address works)' }
+
+  if (-not (GitOut config --local --get http.postBuffer)) { & git config --local http.postBuffer 524288000 }
+  $pb = GitOut config --local --get http.postBuffer
+  if ($pb -and [int64]$pb -ge 52428800) { Good "large uploads enabled (http.postBuffer)" } else { Bad "http.postBuffer is too small" "git config --local http.postBuffer 524288000" }
+
+  $remote = GitOut remote get-url origin
+  if (-not $remote) { Bad "this folder has no GitHub remote" "clone the repo: git clone https://github.com/matpiwowarski/valheim-saves.git" }
+  else {
+    $env:GIT_TERMINAL_PROMPT = "0"
+    $out = Run-Git ls-remote --heads origin
+    if ($script:GitRc -eq 0) { Good "can download from GitHub ($remote)" }
+    else { Bad "can't reach GitHub" "check the internet connection. Git said: $(($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))" }
+    $out = Run-Git push --dry-run --quiet origin HEAD
+    if ($script:GitRc -eq 0) { Good "can upload saves to GitHub (write access OK)" }
+    elseif ($out -match '403|denied|not allowed') { Bad "signed in, but no write access to the repo" "ask the repo owner to add your GitHub account as a collaborator, then accept the e-mail invite" }
+    elseif ($out -match 'fetch first|non-fast-forward|rejected') { Good "can upload saves to GitHub (write access OK; your copy is just behind, load/save will sync it)" }
+    else { Bad "can't upload to GitHub (not signed in?)" "sign in: gh auth login (choose GitHub.com, HTTPS, browser), then gh auth setup-git. Git said: $(($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1))" }
+    Remove-Item Env:\GIT_TERMINAL_PROMPT
+  }
+
+  if (Test-Path $LocalWorlds) { Good "game folder found: $LocalWorlds" }
+  else { Bad "game folder not found: $LocalWorlds" "start Valheim once (or set VALHEIM_WORLDS_DIR if you use a custom folder)" }
+  if (Local-HasWorld) { Good "world $World is in the game folder (save #$(Save-No $LocalW))" }
+  else { Note "world $World is not in the game folder yet (that's fine: 'load' puts it there)" }
+  if (Test-GameRunning) { Note "Valheim is running (close it before load/save)" }
+
+  Write-Host ""
+  if (-not $script:Bad) { Ok "Ready to play. Next: .\saver.cmd load"; return }
+  Fail "Some things need fixing (see ✖ above)."
+}
+
 switch ($Command) {
   "status" { Cmd-Status }
   "load" { Cmd-Load }
   "save" { Cmd-Save }
   "release" { Cmd-Release }
-  default { Fail "Unknown command: $Command (available: status, load, save, release)" }
+  "doctor" { Cmd-Doctor }
+  "setup" { Cmd-Doctor }
+  default { Fail "Unknown command: $Command (available: status, load, save, release, doctor)" }
 }
 exit 0

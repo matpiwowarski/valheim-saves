@@ -81,6 +81,7 @@ make_world "$T/game_Roman/$W" 10 roman
 mkdir -p "$T/game_Roman/${W}_backup_auto-20260101-000000"; echo x > "$T/game_Roman/${W}_backup_auto-20260101-000000/junk"
 touch "$T/game_Roman/$W/.DS_Store"
 
+run Roman doctor;  check "doctor: ready on a configured machine" 0 "Ready to play"
 run Roman load;    check "load with empty repo fails clearly" 1 "no complete"
 run Roman status;  check "status works before first upload" 0 "none"
 run Roman save;    check "first upload without lock" 0 "save #10"

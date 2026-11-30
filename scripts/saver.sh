@@ -13,6 +13,7 @@
 #                          copy the world from the game into the repo + commit + push + release the lock
 #   release  [--yes] [--force]
 #                          release the host lock without saving the world
+#   doctor                 check this computer is ready (git, GitHub sign-in, write access, game folder)
 #
 # Options:
 #   --yes        confirm warnings about possibly losing progress
@@ -512,6 +513,60 @@ cmd_release() {
   ok "Lock released."
 }
 
+cmd_doctor() {
+  # Checks everything a player needs, in order. Exit 0 = ready to play, 1 = something to fix.
+  local bad=0
+  good() { printf '%s✔%s %s\n' "$c_grn" "$c_off" "$*"; }
+  bad()  { printf '%s✖%s %s\n' "$c_red" "$c_off" "$1"; [ $# -ge 2 ] && printf '    → %s\n' "$2"; bad=1; }
+  note() { printf '%s•%s %s\n' "$c_yel" "$c_off" "$*"; }
+
+  if command -v git >/dev/null; then good "git installed ($(git --version | sed 's/git version //'))"
+  else bad "git is not installed" "macOS: xcode-select --install   Windows: winget install --id Git.Git -e"; fi
+
+  if command -v gh >/dev/null; then
+    if gh auth status >/dev/null 2>&1; then good "GitHub CLI (gh) installed and signed in"
+    else note "GitHub CLI (gh) installed but not signed in (optional; only needed if git can't log in: gh auth login, then gh auth setup-git)"; fi
+  else
+    note "GitHub CLI (gh) not installed (optional; helps with signing in: brew install gh / winget install --id GitHub.cli -e)"
+  fi
+
+  local n; n="${VALHEIM_NICK:-$(git config user.name 2>/dev/null)}"
+  if [ -n "$n" ]; then good "nickname: $n"
+  else bad "no nickname set" "git config --global user.name \"YourNick\""; fi
+  [ -n "$(git config user.email 2>/dev/null)" ] || bad "no git e-mail set (needed for saving)" "git config --global user.email \"you@example.com\" (any address works)"
+
+  configure_git
+  if [ "$(git config --local --get http.postBuffer)" -ge 52428800 ] 2>/dev/null; then good "large uploads enabled (http.postBuffer)"
+  else bad "http.postBuffer is too small" "git config --local http.postBuffer 524288000"; fi
+
+  local remote; remote="$(git remote get-url origin 2>/dev/null)"
+  if [ -z "$remote" ]; then
+    bad "this folder has no GitHub remote" "clone the repo: git clone https://github.com/matpiwowarski/valheim-saves.git"
+  else
+    local out
+    if out="$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin 2>&1)"; then good "can download from GitHub ($remote)"
+    else bad "can't reach GitHub" "check the internet connection. Git said: $(printf '%s' "$out" | tail -1)"; fi
+    if out="$(GIT_TERMINAL_PROMPT=0 git push --dry-run --quiet origin HEAD 2>&1)"; then good "can upload saves to GitHub (write access OK)"
+    elif printf '%s' "$out" | grep -qiE '403|denied|not allowed'; then
+      bad "signed in, but no write access to the repo" "ask the repo owner to add your GitHub account as a collaborator, then accept the e-mail invite"
+    elif printf '%s' "$out" | grep -qiE 'fetch first|non-fast-forward|rejected'; then
+      good "can upload saves to GitHub (write access OK; your copy is just behind, load/save will sync it)"
+    else
+      bad "can't upload to GitHub (not signed in?)" "sign in: gh auth login (choose GitHub.com, HTTPS, browser), then gh auth setup-git. Git said: $(printf '%s' "$out" | tail -1)"
+    fi
+  fi
+
+  if [ -d "$LOCAL_WORLDS" ]; then good "game folder found: $LOCAL_WORLDS"
+  else bad "game folder not found: $LOCAL_WORLDS" "start Valheim once (or set VALHEIM_WORLDS_DIR if you use a custom folder)"; fi
+  if local_has_world; then good "world $WORLD is in the game folder (save #$(save_no "$LOCAL_W"))"
+  else note "world $WORLD is not in the game folder yet (that's fine: './saver load' puts it there)"; fi
+  if game_running; then note "Valheim is running (close it before load/save)"; fi
+
+  echo
+  if [ "$bad" = 0 ]; then ok "Ready to play. Next: ./saver load"; return 0; fi
+  fail "Some things need fixing (see ✖ above)." 1
+}
+
 # ---------- main ----------
 CMD="${1:-status}"; [ $# -gt 0 ] && shift
 for a in "$@"; do
@@ -528,6 +583,7 @@ case "$CMD" in
   load)    cmd_load ;;
   save)    cmd_save ;;
   release) cmd_release ;;
-  -h|--help|help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) fail "Unknown command: $CMD (available: status, load, save, release)" ;;
+  doctor|setup) cmd_doctor ;;
+  -h|--help|help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) fail "Unknown command: $CMD (available: status, load, save, release, doctor)" ;;
 esac

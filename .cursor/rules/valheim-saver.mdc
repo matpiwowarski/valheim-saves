@@ -1,0 +1,5 @@
+---
+description: Rules for loading and saving the shared Valheim world
+alwaysApply: true
+---
+All rules and procedures for this repo live in AGENTS.md, shared by every AI agent. Read @AGENTS.md and follow it for every request (answer in the user's language, run ./saver yourself, never overwrite a newer world without asking).
