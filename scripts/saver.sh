@@ -136,12 +136,15 @@ valid_world() {
 repo_has_world()  { valid_world "$REPO_W"; }
 local_has_world() { valid_world "$LOCAL_W"; }
 
-same_world() { [ -d "$REPO_W" ] && [ -d "$LOCAL_W" ] && diff -rq "$REPO_W" "$LOCAL_W" >/dev/null 2>&1; }
+# OS junk files that may appear inside the world folder; never compared or committed.
+DIFF_EXCLUDES=(-x .DS_Store -x Thumbs.db -x desktop.ini -x '._*')
+same_world() { [ -d "$REPO_W" ] && [ -d "$LOCAL_W" ] && diff -rq "${DIFF_EXCLUDES[@]}" "$REPO_W" "$LOCAL_W" >/dev/null 2>&1; }
 
 newest_mtime() {
   local f t max=0
   for f in "$1"/*; do
     [ -f "$f" ] || continue
+    case "${f##*/}" in .DS_Store|Thumbs.db|desktop.ini|._*) continue ;; esac
     t="$(mtime "$f")"; [ "$t" -gt "$max" ] && max="$t"
   done
   echo "$max"
@@ -177,7 +180,7 @@ mirror() {
   rm -rf "$tmp"
   mkdir -p "$(dirname "$dst")"
   cp -Rp "$src" "$tmp" || { rm -rf "$tmp"; fail "Copying the world failed."; }
-  diff -rq "$src" "$tmp" >/dev/null 2>&1 || { rm -rf "$tmp"; fail "Copy verification failed ($tmp)."; }
+  diff -rq "${DIFF_EXCLUDES[@]}" "$src" "$tmp" >/dev/null 2>&1 || { rm -rf "$tmp"; fail "Copy verification failed ($tmp)."; }
   rm -rf "$dst"
   mv "$tmp" "$dst" || fail "Could not move the copied world into place ($dst)."
 }
@@ -224,9 +227,21 @@ git_push() {
 lock_get() { [ -f "$LOCK_FILE" ] && sed -n "s/^$1=//p" "$LOCK_FILE" | head -1; }
 lock_holder() { lock_get host; }
 
+iso_to_epoch() {
+  if [ "$OS" = mac ]; then date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null; else date -u -d "$1" +%s 2>/dev/null; fi
+}
+
+# " (5 h ago)" style suffix for a lock timestamp; empty if unparsable.
+lock_age() {
+  local e; e="$(iso_to_epoch "$1")"; [ -n "$e" ] || return 0
+  local h=$(( ($(date +%s) - e) / 3600 ))
+  if [ "$h" -ge 12 ]; then echo " ($h h ago – maybe they forgot to save?)"; else echo " ($h h ago)"; fi
+}
+
 lock_describe() {
   [ -f "$LOCK_FILE" ] || { echo "free (nobody is hosting)"; return; }
-  echo "$(lock_get host) since $(lock_get since) (machine: $(lock_get machine))"
+  local since; since="$(lock_get since)"
+  echo "$(lock_get host) since $since$(lock_age "$since") (machine: $(lock_get machine))"
 }
 
 # ---------- commands ----------
@@ -240,7 +255,8 @@ cmd_status() {
     local remote_lock
     remote_lock="$(git show "@{u}:$LOCK_FILE" 2>/dev/null)"
     if [ -n "$remote_lock" ]; then
-      echo "${c_bld}Host:${c_off} $(printf '%s\n' "$remote_lock" | sed -n 's/^host=//p') since $(printf '%s\n' "$remote_lock" | sed -n 's/^since=//p')"
+      local rs; rs="$(printf '%s\n' "$remote_lock" | sed -n 's/^since=//p')"
+      echo "${c_bld}Host:${c_off} $(printf '%s\n' "$remote_lock" | sed -n 's/^host=//p') since $rs$(lock_age "$rs")"
     else
       echo "${c_bld}Host:${c_off} free (nobody is hosting)"
     fi
@@ -351,10 +367,6 @@ cmd_save() {
       fail "The lock is held by $(lock_describe), not you. Your save would overwrite their game. If this is a mistake, use --force." 2
     fi
   fi
-  if [ -z "$holder" ] && repo_has_world; then
-    warn "Nobody held the lock, and the repo already has a world ($(describe_repo))."
-    confirm "Really upload your version of the world?"
-  fi
 
   # 2. freshness checks
   local rel=new
@@ -363,7 +375,13 @@ cmd_save() {
     local base cur; base="$(cat "$STATE_FILE" 2>/dev/null)"; cur="$(world_commit)"
     if [ "$rel" != same ] && [ -n "$base" ] && [ "$base" != "$cur" ]; then
       warn "Someone saved the world after you loaded it ($(describe_repo))."
+      warn "Your world: $(describe_local). Uploading replaces their progress with yours."
       confirm "Overwrite their save with your version?"
+    elif [ -z "$holder" ] && [ "$rel" = newer ]; then
+      warn "Nobody had the world loaded (no host lock), so it looks like you played without './saver load' first."
+      warn "Your world: $(describe_local). Repo: $(describe_repo)."
+      warn "If you started from the latest repo save, uploading is safe. If someone else also played meanwhile, their progress would be replaced."
+      confirm "Upload your world as the new shared save?"
     elif [ -z "$base" ] && [ "$holder" = "$me" ]; then
       warn "I don't know which version you loaded (no .saver-state)."
     fi

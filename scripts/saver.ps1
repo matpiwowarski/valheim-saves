@@ -33,6 +33,7 @@ $RepoWRel = "worlds/$World"
 $LocalWorlds = if ($env:VALHEIM_WORLDS_DIR) { $env:VALHEIM_WORLDS_DIR } else { Join-Path $env:USERPROFILE "AppData\LocalLow\IronGate\Valheim\worlds_local" }
 $LocalW = Join-Path $LocalWorlds $World
 $MaxFileMB = 95
+$Junk = @(".DS_Store", "Thumbs.db", "desktop.ini")
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
 $OptYes = ($Options -contains "--yes") -or ($Options -contains "-y")
@@ -88,7 +89,7 @@ function Local-HasWorld { Valid-World $LocalW }
 
 function Folder-Signature($dir) {
   $root = (Resolve-Path $dir).Path
-  $items = Get-ChildItem -File -Recurse $dir | Sort-Object FullName | ForEach-Object {
+  $items = Get-ChildItem -File -Recurse -Force $dir | Where-Object { $_.Name -notin $Junk -and $_.Name -notlike "._*" } | Sort-Object FullName | ForEach-Object {
     $_.FullName.Substring($root.Length).TrimStart('\', '/') + "|" + (Get-FileHash $_.FullName).Hash
   }
   return ($items -join "`n")
@@ -98,7 +99,7 @@ function Same-World {
   return (Folder-Signature $RepoW) -eq (Folder-Signature $LocalW)
 }
 function Newest-Mtime($dir) {
-  $f = Get-ChildItem -File $dir | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  $f = Get-ChildItem -File $dir | Where-Object { $_.Name -notin $Junk } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
   if ($f) { return $f.LastWriteTime } else { return [datetime]::MinValue }
 }
 
@@ -177,9 +178,17 @@ function Lock-Get($key) {
   foreach ($l in [IO.File]::ReadAllLines($LockFile)) { if ($l -like "$key=*") { return $l.Substring($key.Length + 1) } }
   return ""
 }
+function Lock-Age($since) {
+  try {
+    $t = [DateTime]::ParseExact($since, "yyyy-MM-ddTHH:mm:ssZ", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+  } catch { return "" }
+  $h = [int][math]::Floor(((Get-Date).ToUniversalTime() - $t).TotalHours)
+  if ($h -ge 12) { return " ($h h ago – maybe they forgot to save?)" } else { return " ($h h ago)" }
+}
 function Lock-Describe {
   if (-not (Test-Path $LockFile)) { return "free (nobody is hosting)" }
-  return "$(Lock-Get host) since $(Lock-Get since) (machine: $(Lock-Get machine))"
+  $since = Lock-Get since
+  return "$(Lock-Get host) since $since$(Lock-Age $since) (machine: $(Lock-Get machine))"
 }
 
 # ---------- commands ----------
@@ -194,7 +203,7 @@ function Cmd-Status {
     if ($rl) {
       $h = ($rl -split "`n" | Where-Object { $_ -like "host=*" }) -replace '^host=', ''
       $s = ($rl -split "`n" | Where-Object { $_ -like "since=*" }) -replace '^since=', ''
-      Info "Host: $h since $s"
+      Info "Host: $h since $s$(Lock-Age $s)"
     } else { Info "Host: free (nobody is hosting)" }
   } else { Info "Host: $(Lock-Describe)" }
   Info "World: $World"
@@ -280,10 +289,6 @@ function Cmd-Save {
     if ($OptForce) { Warn "Saving despite $holder's lock (--force)." }
     else { Fail "The lock is held by $(Lock-Describe), not you. Your save would overwrite their game. If this is a mistake, use --force." 2 }
   }
-  if (-not $holder -and (Repo-HasWorld)) {
-    Warn "Nobody held the lock, and the repo already has a world ($(Describe-Repo))."
-    Confirm-Step "Really upload your version of the world?"
-  }
 
   $rel = "new"
   if (Repo-HasWorld) {
@@ -292,7 +297,13 @@ function Cmd-Save {
     $cur = World-Commit
     if ($rel -ne "same" -and $base -and $base -ne $cur) {
       Warn "Someone saved the world after you loaded it ($(Describe-Repo))."
+      Warn "Your world: $(Describe-Local). Uploading replaces their progress with yours."
       Confirm-Step "Overwrite their save with your version?"
+    } elseif (-not $holder -and $rel -eq "newer") {
+      Warn "Nobody had the world loaded (no host lock), so it looks like you played without 'load' first."
+      Warn "Your world: $(Describe-Local). Repo: $(Describe-Repo)."
+      Warn "If you started from the latest repo save, uploading is safe. If someone else also played meanwhile, their progress would be replaced."
+      Confirm-Step "Upload your world as the new shared save?"
     } elseif (-not $base -and $holder -eq $me) { Warn "I don't know which version you loaded (no .saver-state)." }
     if ($rel -eq "older") {
       Warn "Your local world ($(Describe-Local)) is OLDER than the repo ($(Describe-Repo))."

@@ -1,0 +1,29 @@
+name: tests
+
+# Runs the save/load scripts end-to-end against a throwaway repo (never touches the real world).
+on:
+  push:
+    paths: ["scripts/**", "tests/**", "saver", "saver.cmd", ".github/workflows/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        impl: [bash, ps]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        shell: bash
+        env:
+          # Windows players use saver.cmd -> Windows PowerShell 5.1, so test that one there.
+          SAVER_PS: ${{ matrix.os == 'windows-latest' && 'powershell' || 'pwsh' }}
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          git config --global init.defaultBranch main
+          tests/run-tests.sh ${{ matrix.impl }}
