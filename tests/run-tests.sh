@@ -192,17 +192,23 @@ run Mateusz resync; check "second resync is a no-op" 0 "Nothing to do"
 run Mateusz load;   check "load works after resync" 0 "Lock taken"
 run Mateusz release; check "release after resync" 0 "released"
 
-# Discord announce straight from the host's computer (dry run: nothing is sent)
-export VALHEIM_DISCORD_DRY_RUN=1
-run Mateusz announce --code 123456; check "announce without webhook explains how to set it" 1 "webhook"
-run Mateusz webhook https://example.com/hook; check "invalid webhook URL rejected" 1 "doesn't look like"
-run Mateusz webhook https://discord.com/api/webhooks/123/abc_DEF-1; check "webhook saved locally" 0 "never uploaded"
-assert "webhook URL is not in any tracked file" test -z "$(git -C "$T/Mateusz" status --porcelain)"
-run Mateusz load;   check "load before announce" 0
-run Mateusz announce --code 654321 --password 'se"cret pw'; check "announce posts join code" 0 "654321"
-check "password sent as a spoiler" 0 '||'
-run Mateusz release; check "release after announce" 0 "released"
-unset VALHEIM_DISCORD_DRY_RUN
+# Discord announce: join code + password encrypted for GitHub Actions (dry run: encrypt, don't send)
+export VALHEIM_ANNOUNCE_DRY_RUN=1
+run Mateusz announce --code 123456; check "announce before owner setup explains it" 1 "setup-announce-key"
+K="$T/keys"; mkdir -p "$K" "$T/Mateusz/config"
+openssl genrsa -out "$K/key.pem" 2048 2>/dev/null
+openssl rsa -in "$K/key.pem" -pubout -out "$T/Mateusz/config/announce-public.pem" 2>/dev/null
+MOD_B64="$(openssl rsa -pubin -in "$T/Mateusz/config/announce-public.pem" -modulus -noout | sed 's/^Modulus=//' | perl -ne 'print pack("H*", $_)' | openssl base64 -A)"
+printf '<RSAKeyValue><Modulus>%s</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>\n' "$MOD_B64" > "$T/Mateusz/config/announce-public.xml"
+run Mateusz announce --code 654321 --password 'se"cret pw'; check "announce encrypts the payload" 0 "Encrypted"
+CIPHER="$(printf '%s' "$OUT" | sed -n 's/^DRY RUN, encrypted payload: //p' | tr -d '\r')"
+PLAIN="$(printf '%s' "$CIPHER" | openssl base64 -d -A | openssl pkeyutl -decrypt -inkey "$K/key.pem" -pkeyopt rsa_padding_mode:oaep 2>/dev/null | tr -d '\r')"
+assert "payload decrypts with the private key (format v1)" test "$(printf '%s' "$PLAIN" | sed -n 1p)" = v1
+assert "decrypted join code is right" test "$(printf '%s' "$PLAIN" | sed -n 4p)" = 654321
+assert "decrypted password is right" test "$(printf '%s' "$PLAIN" | sed -n 5p)" = 'se"cret pw'
+assert "password is not visible in the encrypted payload" sh -c "! printf '%s' '$CIPHER' | grep -q secret"
+rm -rf "$T/Mateusz/config" "$K"
+unset VALHEIM_ANNOUNCE_DRY_RUN
 
 # dirty repo is refused
 rm -f "$T/Roman/.git/hooks/pre-push"; echo junk > "$T/Roman/stray.txt"

@@ -13,8 +13,7 @@
       "Bash(./saver doctor)",
       "Bash(gh auth status)",
       "Bash(git remote get-url:*)",
-      "Bash(./saver announce:*)",
-      "Bash(./saver webhook)"
+      "Bash(./saver announce:*)"
     ],
     "deny": [
       "Bash(git push --force:*)",

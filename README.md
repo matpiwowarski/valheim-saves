@@ -127,7 +127,7 @@ The world is split into small chunk files (a few MB in total), so it lives in pl
 
 ## Discord notifications
 
-**Join code and password:** after starting the server, the host (or their AI agent) runs `./saver announce --code 123456 --password secret` and the group's channel gets "🟢 X started the Gayheim server" with the code and the password hidden as a spoiler. This goes straight from the host's computer to Discord, never through GitHub, because the repo is public. Each player stores the webhook URL once with `./saver webhook <url>` (ask the owner for it privately); it lives only in `.git/config`.
+**Join code and password:** after starting the server, the host (or their AI agent) runs `./saver announce --code 123456 --password secret` and the channel gets "🟢 X started the Gayheim server" with the code and the password hidden as a spoiler. Because the repo is public, the script encrypts both with the public key in `config/` before sending them through GitHub Actions; only the Action can decrypt them (repo secret `ANNOUNCE_PRIVATE_KEY`). Needs the GitHub CLI signed in (`gh auth login`). The owner sets it up once with `scripts/setup-announce-key.sh`.
 
 **Lock and save events:** a GitHub Action (`.github/workflows/discord.yml`) posts to the group's Discord channel when someone starts hosting, saves the world or releases the lock. Players don't set anything up. The webhook URL is stored only as the repo secret `DISCORD_WEBHOOK_URL` (never in the code, since the repo is public). To test it: Actions → discord → Run workflow.
 
@@ -150,6 +150,8 @@ saver, saver.cmd   shortcuts to the scripts
 scripts/saver.sh   script for macOS/Linux/Git Bash
 scripts/saver.ps1  script for Windows PowerShell
 scripts/compact-history.sh  owner-only history compaction
+scripts/setup-announce-key.sh  owner-only, one-time: keys for encrypted Discord announcements
+config/            public key for encrypted announcements
 saver.conf         world name
 AGENTS.md          rules and procedures for any AI agent
 docs/FIRST-TIME-SETUP.md  step-by-step setup guide (git, GitHub sign-in, access)

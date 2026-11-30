@@ -2,7 +2,7 @@
 # The world is a folder: worlds_local\<WORLD>\ (*.chunk + _main.<N>.chunks/.db2/.fwl2/.ok).
 #
 # Usage:  .\saver.cmd <command> [options]     (or: powershell -ExecutionPolicy Bypass -File scripts\saver.ps1 <command>)
-#   status | load | save | release | doctor | resync | announce | webhook
+#   status | load | save | release | doctor | resync | announce
 # Options: --yes, --force, --keep-lock, --code <join code>, --password <pw> (announce)
 # Exit codes: 0 OK, 1 error, 2 lock held by someone else, 3 confirmation needed, 4 game running
 
@@ -36,9 +36,8 @@ $MaxFileMB = 95
 $Junk = @(".DS_Store", "Thumbs.db", "desktop.ini")
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
-$OptYes = $false; $OptForce = $false; $OptKeep = $false; $OptCode = ""; $OptPassword = ""; $Arg1 = ""
+$OptYes = $false; $OptForce = $false; $OptKeep = $false; $OptCode = ""; $OptPassword = ""
 $rest = @($Options)
-if ($Command -eq "webhook" -and $rest.Count -gt 0) { $Arg1 = $rest[0]; $rest = @($rest | Select-Object -Skip 1) }
 for ($k = 0; $k -lt $rest.Count; $k++) {
   switch ($rest[$k]) {
     { $_ -in "--yes", "-y" } { $OptYes = $true }
@@ -479,7 +478,8 @@ function Cmd-Doctor {
   if (Local-HasWorld) { Good "world $World is in the game folder (save #$(Save-No $LocalW))" }
   else { Note "world $World is not in the game folder yet (that's fine: 'load' puts it there)" }
   if (Test-GameRunning) { Note "Valheim is running (close it before load/save)" }
-  if (Webhook-Url) { Good "Discord webhook set (announce works)" } else { Note "no Discord webhook on this computer (optional; needed to post the join code: .\saver.cmd webhook <url>)" }
+  $ghOk = $false; if (Get-Command gh -ErrorAction SilentlyContinue) { & gh auth status *> $null; $ghOk = ($LASTEXITCODE -eq 0) }
+  if ($ghOk -and (Test-Path $PubKeyXml)) { Good "Discord announce ready (gh signed in)" } else { Note "Discord announce of the join code needs the GitHub CLI signed in (gh auth login) and the owner's one-time key setup" }
   $mb = Repo-SizeMB
   if ($mb -ge $RepoWarnMB) { Note "repo history is $mb MB: time to compact it (docs/COMPACT-HISTORY.md)" } else { Good "repo history size OK ($mb MB)" }
   & git fetch --quiet 2>$null
@@ -514,55 +514,45 @@ function Cmd-Resync {
   Ok "Done: your copy now follows GitHub's compacted history."
 }
 
-# ---------- Discord (direct from this computer; the webhook URL never goes into the repo) ----------
-function Webhook-Url { if ($env:VALHEIM_DISCORD_WEBHOOK) { $env:VALHEIM_DISCORD_WEBHOOK } else { GitOut config --local --get valheim.discordWebhook } }
-function Valid-Webhook($u) { $u -match '^https://((ptb|canary)\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$' }
+# ---------- Discord announce (join code + password, encrypted for GitHub Actions) ----------
+# The repo is public, so the join code and password are encrypted with config/announce-public.xml
+# (same key as announce-public.pem) before they leave this computer. Only the GitHub Action can
+# decrypt them (repo secret ANNOUNCE_PRIVATE_KEY). Owner's one-time setup: scripts/setup-announce-key.sh
+$PubKeyXml = Join-Path $RepoDir "config\announce-public.xml"
 
-function Discord-Post($content) {
-  $body = @{ username = "Valheim saver"; allowed_mentions = @{ parse = @() }; content = $content } | ConvertTo-Json -Compress -Depth 4
-  if ($env:VALHEIM_DISCORD_DRY_RUN) { Write-Host "DRY RUN, would post: $body"; return }
-  try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-RestMethod -Method Post -Uri (Webhook-Url) -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
-  } catch {
-    $code = $null; try { $code = [int]$_.Exception.Response.StatusCode } catch {}
-    if ($code -in 401, 403, 404) { Fail "Discord rejected the webhook (HTTP $code). It may have been deleted; ask the owner for the current URL and run: .\saver.cmd webhook <url>" }
-    Fail "Could not post to Discord ($($_.Exception.Message)). Check the internet connection and try again."
-  }
+function Encrypt-ForActions($text) {
+  $rsa = [System.Security.Cryptography.RSA]::Create()
+  $rsa.FromXmlString([IO.File]::ReadAllText($PubKeyXml).Trim())
+  $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+  $enc = $rsa.Encrypt($bytes, [System.Security.Cryptography.RSAEncryptionPadding]::OaepSHA1)
+  return [Convert]::ToBase64String($enc)
 }
-
-function Cmd-Webhook {
-  if (-not $Arg1) {
-    $u = Webhook-Url
-    if ($u) { Ok "Discord webhook is set on this computer (…$($u.Substring([Math]::Max(0, $u.Length - 6))))." }
-    else { Info "No Discord webhook set. Ask the repo owner for the URL (privately) and run: .\saver.cmd webhook <url>" }
-    return
-  }
-  if ($Arg1 -eq "--remove") { & git config --local --unset valheim.discordWebhook 2>$null; Ok "Discord webhook removed from this computer."; return }
-  if (-not (Valid-Webhook $Arg1)) { Fail "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)." }
-  & git config --local valheim.discordWebhook $Arg1
-  Ok "Discord webhook saved for this computer only (in .git/config, never uploaded)."
-}
+function Clean-Field($v) { ("$v" -replace "`t", ' ' -replace '[\x00-\x1f]', '').Trim() }
 
 function Cmd-Announce {
   Require-Tools
   $me = Get-Nick
-  if (-not (Webhook-Url)) { Fail "No Discord webhook set on this computer. Ask the repo owner for the URL (privately) and run: .\saver.cmd webhook <url>" }
+  if (-not (Test-Path $PubKeyXml)) { Fail "Announcing isn't set up yet (no config/announce-public.xml). The repo owner runs scripts/setup-announce-key.sh once." }
   $holder = Lock-Get host
   if ($holder -ne $me) { Warn "You don't hold the host lock (holder: $(if ($holder) { $holder } else { 'nobody' })). Announcing anyway." }
   $code = $OptCode
   $pw = if ($OptPassword) { $OptPassword } else { $env:VALHEIM_SERVER_PASSWORD }
   if (-not $code -and -not [Console]::IsInputRedirected) { $code = Read-Host "Join code (shown in game after the server starts)" }
   if (-not $pw -and -not [Console]::IsInputRedirected) { $pw = Read-Host "Server password (leave empty if none)" }
-  $code = "$code" -replace '[\r\n]', '' ; $code = $code.Trim()
-  $pw = "$pw" -replace '[\r\n]', '' -replace "`t", ' '
-  $msg = "🟢 **$me** started the **$World** server."
-  if ($code) { $msg += "`nJoin code: **``$code``**" }
-  if ($pw) { $msg += "`nPassword: ||``$pw``||" }
-  if (-not $code) { $msg += "`nJoin through Steam (friends list → Join game)." }
-  Discord-Post $msg
-  $extra = ""; if ($code) { $extra += " (join code $code)" }; if ($pw) { $extra += ", password hidden as a spoiler" }
-  Ok "Posted to Discord$extra."
+  $code = Clean-Field $code; $pw = Clean-Field $pw; $who = Clean-Field $me
+  if ($code.Length -gt 32) { Fail "That join code looks too long." }
+  if ($pw.Length -gt 64) { Fail "The password is too long to announce (max 64 characters)." }
+  if ($who.Length -gt 40) { $who = $who.Substring(0, 40) }
+  try { $cipher = Encrypt-ForActions "v1`n$who`n$World`n$code`n$pw`n" } catch { Fail "Could not encrypt the join code: $($_.Exception.Message)" }
+  if ($env:VALHEIM_ANNOUNCE_DRY_RUN) { Write-Host "DRY RUN, encrypted payload: $cipher"; Ok "Encrypted (not sent)."; return }
+  if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "The GitHub CLI (gh) is needed to announce. Install it: winget install --id GitHub.cli -e, then sign in: gh auth login" }
+  & gh auth status *> $null
+  if ($LASTEXITCODE -ne 0) { Fail "The GitHub CLI isn't signed in. Run: gh auth login" }
+  $repo = (GitOut remote get-url origin) -replace '^(https://github\.com/|git@github\.com:)', '' -replace '\.git$', ''
+  & gh workflow run discord.yml --repo $repo --ref main -f "announce=$cipher" *> $null
+  if ($LASTEXITCODE -ne 0) { Fail "Could not start the Discord announcement on GitHub (check gh auth status and your write access)." }
+  $extra = ""; if ($code) { $extra += " with join code $code" }; if ($pw) { $extra += " and the password as a spoiler" }
+  Ok "Sent (encrypted). The Discord message appears in about 20 seconds$extra."
 }
 
 switch ($Command) {
@@ -574,7 +564,6 @@ switch ($Command) {
   "setup" { Cmd-Doctor }
   "resync" { Cmd-Resync }
   "announce" { Cmd-Announce }
-  "webhook" { Cmd-Webhook }
-  default { Fail "Unknown command: $Command (available: status, load, save, release, announce, doctor, resync, webhook)" }
+  default { Fail "Unknown command: $Command (available: status, load, save, release, announce, doctor, resync)" }
 }
 exit 0

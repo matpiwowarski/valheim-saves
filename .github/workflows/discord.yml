@@ -3,13 +3,20 @@ name: discord
 # Posts to a Discord channel when someone takes the host lock, saves the world or releases the lock.
 # Setup (once, by the repo owner): Settings → Secrets and variables → Actions → New repository secret
 #   Name: DISCORD_WEBHOOK_URL   Value: the webhook URL from Discord (channel settings → Integrations → Webhooks).
+# Join code + password: './saver announce' encrypts them with config/announce-public.pem and starts this
+# workflow with the ciphertext; only the secret ANNOUNCE_PRIVATE_KEY can decrypt it (scripts/setup-announce-key.sh).
 # Without the secret this workflow does nothing. Players don't configure anything.
 
 on:
   push:
     branches: [main]
     paths: ["HOST.lock", "worlds/**"]
-  workflow_dispatch:   # "Run workflow" button: sends a test message
+  workflow_dispatch:   # "Run workflow" button with an empty input: sends a test message
+    inputs:
+      announce:
+        description: "Encrypted announcement from './saver announce' (leave empty for a test message)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -24,6 +31,8 @@ jobs:
       - name: Post to Discord
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ANNOUNCE_KEY: ${{ secrets.ANNOUNCE_PRIVATE_KEY }}
+          ANNOUNCE: ${{ github.event.inputs.announce }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
           EVENT: ${{ github.event_name }}
@@ -36,6 +45,28 @@ jobs:
               | curl -fsS -H 'Content-Type: application/json' -d @- "$WEBHOOK" >/dev/null
           }
 
+          if [ "$EVENT" = workflow_dispatch ] && [ -n "$ANNOUNCE" ]; then
+            [ -n "$ANNOUNCE_KEY" ] || { echo "::error::ANNOUNCE_PRIVATE_KEY secret is missing (run scripts/setup-announce-key.sh)"; exit 1; }
+            umask 077
+            printf '%s\n' "$ANNOUNCE_KEY" > "$RUNNER_TEMP/k.pem"
+            printf '%s' "$ANNOUNCE" | openssl base64 -d -A > "$RUNNER_TEMP/c.bin"
+            if ! openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/k.pem" -pkeyopt rsa_padding_mode:oaep -in "$RUNNER_TEMP/c.bin" -out "$RUNNER_TEMP/p.txt" 2>/dev/null; then
+              rm -f "$RUNNER_TEMP/k.pem"; echo "::error::Could not decrypt the announcement (key mismatch?)"; exit 1
+            fi
+            rm -f "$RUNNER_TEMP/k.pem" "$RUNNER_TEMP/c.bin"
+            { read -r ver; read -r who; read -r world; read -r code; read -r pw; } < "$RUNNER_TEMP/p.txt" || true
+            rm -f "$RUNNER_TEMP/p.txt"
+            [ -n "$code" ] && echo "::add-mask::$code"
+            [ -n "$pw" ] && echo "::add-mask::$pw"
+            [ "$ver" = v1 ] || { echo "::error::Unknown announcement format"; exit 1; }
+            msg="🟢 **$who** started the **$world** server."
+            [ -n "$code" ] && msg="$msg"$'\n'"Join code: **\`$code\`**"
+            [ -n "$pw" ] && msg="$msg"$'\n'"Password: ||\`$pw\`||"
+            [ -z "$code" ] && msg="$msg"$'\n'"Join through Steam (friends list → Join game)."
+            post "$msg"
+            echo "Announcement posted."
+            exit 0
+          fi
           if [ "$EVENT" = workflow_dispatch ]; then
             post "✅ Valheim saver is connected to this channel. You'll see who is hosting and when the world is saved."
             exit 0

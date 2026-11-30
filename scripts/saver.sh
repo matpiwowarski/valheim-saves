@@ -16,9 +16,7 @@
 #   doctor                 check this computer is ready (git, GitHub sign-in, write access, game folder)
 #   resync   [--yes]       one-time switch after the owner compacted the history (docs/COMPACT-HISTORY.md)
 #   announce --code <join code> [--password <pw>]
-#                          post "server started" with join code/password to Discord, straight from this computer
-#   webhook  [<url>|--remove]
-#                          store this computer's Discord webhook URL (in .git/config only, never committed)
+#                          post "server started" + join code/password to Discord (encrypted, via GitHub Actions; needs gh)
 #
 # Options:
 #   --yes        confirm warnings about possibly losing progress
@@ -589,8 +587,8 @@ cmd_doctor() {
   else note "world $WORLD is not in the game folder yet (that's fine: './saver load' puts it there)"; fi
   if game_running; then note "Valheim is running (close it before load/save)"; fi
 
-  if [ -n "$(webhook_url)" ]; then good "Discord webhook set (announce works)"
-  else note "no Discord webhook on this computer (optional; needed to post the join code: ./saver webhook <url>)"; fi
+  if command -v gh >/dev/null && gh auth status >/dev/null 2>&1 && [ -f "$PUBKEY" ]; then good "Discord announce ready (gh signed in)"
+  else note "Discord announce of the join code needs the GitHub CLI signed in (gh auth login) and the owner's one-time key setup"; fi
   local mb; mb="$(repo_size_mb)"
   if [ "${mb:-0}" -ge "$REPO_WARN_MB" ]; then note "repo history is ${mb} MB: time to compact it (docs/COMPACT-HISTORY.md)"
   else good "repo history size OK (${mb} MB)"; fi
@@ -623,73 +621,52 @@ cmd_resync() {
   ok "Done: your copy now follows GitHub's compacted history."
 }
 
-# ---------- Discord (direct from this computer; the webhook URL never goes into the repo) ----------
-webhook_url() { echo "${VALHEIM_DISCORD_WEBHOOK:-$(git config --local --get valheim.discordWebhook 2>/dev/null)}"; }
-valid_webhook() { printf '%s' "$1" | grep -qE '^https://((ptb|canary)\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$'; }
+# ---------- Discord announce (join code + password, encrypted for GitHub Actions) ----------
+# The repo is public, so the join code and password are encrypted with config/announce-public.pem
+# before they leave this computer. Only the GitHub Action can decrypt them (private key = repo secret
+# ANNOUNCE_PRIVATE_KEY) and post them to Discord. Set up once by the owner: scripts/setup-announce-key.sh
+PUBKEY="$REPO_DIR/config/announce-public.pem"
 
-json_escape() {
-  # minimal JSON string escaping for bash 3.2 (no jq needed)
-  printf '%s' "$1" | tr '\t' ' ' | tr -d '\000-\010\013-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'
+encrypt_for_actions() {
+  # stdin: plaintext -> stdout: base64 ciphertext (RSA-OAEP, SHA-1)
+  local out
+  out="$(openssl pkeyutl -encrypt -pubin -inkey "$PUBKEY" -pkeyopt rsa_padding_mode:oaep 2>/dev/null | openssl base64 -A)" \
+    && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  openssl rsautl -encrypt -oaep -pubin -inkey "$PUBKEY" 2>/dev/null | openssl base64 -A
 }
 
-discord_post() {
-  local url; url="$(webhook_url)"
-  local body
-  body="{\"username\":\"Valheim saver\",\"allowed_mentions\":{\"parse\":[]},\"content\":\"$(json_escape "$1")\"}"
-  if [ -n "${VALHEIM_DISCORD_DRY_RUN:-}" ]; then printf 'DRY RUN, would post: %s\n' "$body"; return 0; fi
-  command -v curl >/dev/null || fail "curl is missing, can't post to Discord."
-  local code
-  code="$(printf '%s' "$body" | curl -sS -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data-binary @- "$url" 2>/dev/null)"
-  case "$code" in
-    2*) return 0 ;;
-    401|403|404) fail "Discord rejected the webhook (HTTP $code). It may have been deleted; ask the owner for the current URL and run: ./saver webhook <url>" ;;
-    *) fail "Could not post to Discord (HTTP ${code:-no answer}). Check the internet connection and try again." ;;
-  esac
-}
-
-cmd_webhook() {
-  # ./saver webhook <url>   store the Discord webhook for this computer (only in .git/config, never committed)
-  # ./saver webhook         show whether one is set
-  # ./saver webhook --remove
-  local arg="${ARG1:-}"
-  if [ -z "$arg" ]; then
-    local u; u="$(webhook_url)"
-    if [ -n "$u" ]; then ok "Discord webhook is set on this computer (…${u: -6})."; else info "No Discord webhook set. Ask the repo owner for the URL (privately) and run: ./saver webhook <url>"; fi
-    return 0
-  fi
-  if [ "$arg" = "--remove" ]; then git config --local --unset valheim.discordWebhook 2>/dev/null; ok "Discord webhook removed from this computer."; return 0; fi
-  valid_webhook "$arg" || fail "That doesn't look like a Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>)."
-  git config --local valheim.discordWebhook "$arg"
-  ok "Discord webhook saved for this computer only (in .git/config, never uploaded)."
-}
+clean_field() { printf '%s' "$1" | tr '\t' ' ' | tr -d '\000-\037' | sed 's/^ *//;s/ *$//'; }
 
 cmd_announce() {
   # ./saver announce --code <join code> [--password <password>]
   require_tools
   local me; me="$(nick)"
-  [ -n "$(webhook_url)" ] || fail "No Discord webhook set on this computer. Ask the repo owner for the URL (privately) and run: ./saver webhook <url>"
+  [ -f "$PUBKEY" ] || fail "Announcing isn't set up yet (no config/announce-public.pem). The repo owner runs scripts/setup-announce-key.sh once."
+  command -v openssl >/dev/null || fail "openssl is missing (it ships with macOS and Git for Windows)."
   local holder; holder="$(lock_holder)"
   [ "$holder" = "$me" ] || warn "You don't hold the host lock (holder: ${holder:-nobody}). Announcing anyway."
   local code="${OPT_CODE:-}" pw="${OPT_PASSWORD:-${VALHEIM_SERVER_PASSWORD:-}}"
   if [ -z "$code" ] && [ -t 0 ]; then printf 'Join code (shown in game after the server starts): '; read -r code; fi
   if [ -z "$pw" ] && [ -t 0 ]; then printf 'Server password (leave empty if none): '; read -r pw; fi
-  code="$(printf '%s' "$code" | tr -d '\r\n' | sed 's/^ *//;s/ *$//')"
-  pw="$(printf '%s' "$pw" | tr -d '\r\n')"
-  local msg="🟢 **$me** started the **$WORLD** server."
-  [ -n "$code" ] && msg="$msg
-Join code: **\`$code\`**"
-  [ -n "$pw" ] && msg="$msg
-Password: ||\`$pw\`||"
-  [ -z "$code" ] && msg="$msg
-Join through Steam (friends list → Join game)."
-  discord_post "$msg"
-  ok "Posted to Discord${code:+ (join code $code)}${pw:+, password hidden as a spoiler}."
+  code="$(clean_field "$code")"; pw="$(clean_field "$pw")"; local who; who="$(clean_field "$me")"
+  [ ${#code} -le 32 ] || fail "That join code looks too long."
+  [ ${#pw} -le 64 ] || fail "The password is too long to announce (max 64 characters)."
+  local who_short; who_short="$(printf '%s' "$who" | cut -c1-40)"
+  local cipher
+  cipher="$(printf 'v1\n%s\n%s\n%s\n%s\n' "$who_short" "$WORLD" "$code" "$pw" | encrypt_for_actions)"
+  [ -n "$cipher" ] || fail "Could not encrypt the join code (openssl failed)."
+  if [ -n "${VALHEIM_ANNOUNCE_DRY_RUN:-}" ]; then printf 'DRY RUN, encrypted payload: %s\n' "$cipher"; ok "Encrypted (not sent)."; return 0; fi
+  command -v gh >/dev/null || fail "The GitHub CLI (gh) is needed to announce. Install it (macOS: brew install gh, Windows: winget install --id GitHub.cli -e) and sign in: gh auth login"
+  gh auth status >/dev/null 2>&1 || fail "The GitHub CLI isn't signed in. Run: gh auth login"
+  local repo; repo="$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')"
+  gh workflow run discord.yml --repo "$repo" --ref main -f announce="$cipher" >/dev/null 2>&1 \
+    || fail "Could not start the Discord announcement on GitHub (check gh auth status and your write access)."
+  ok "Sent (encrypted). The Discord message appears in about 20 seconds${code:+ with join code $code}${pw:+ and the password as a spoiler}."
 }
 
 # ---------- main ----------
 CMD="${1:-status}"; [ $# -gt 0 ] && shift
-OPT_CODE=""; OPT_PASSWORD=""; ARG1=""
-if [ "$CMD" = webhook ] && [ $# -gt 0 ]; then ARG1="$1"; shift; fi
+OPT_CODE=""; OPT_PASSWORD=""
 while [ $# -gt 0 ]; do
   a="$1"; shift
   case "$a" in
@@ -711,7 +688,6 @@ case "$CMD" in
   doctor|setup) cmd_doctor ;;
   resync)  cmd_resync ;;
   announce) cmd_announce ;;
-  webhook) cmd_webhook ;;
   -h|--help|help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//' ;;
-  *) fail "Unknown command: $CMD (available: status, load, save, release, announce, doctor, resync, webhook)" ;;
+  *) fail "Unknown command: $CMD (available: status, load, save, release, announce, doctor, resync)" ;;
 esac
