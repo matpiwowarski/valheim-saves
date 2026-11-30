@@ -1,0 +1,7 @@
+# Valheim world files are binary. They are small (chunked), so plain git is used, no LFS needed.
+worlds/*/** binary
+# Line endings
+*.sh text eol=lf
+saver text eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

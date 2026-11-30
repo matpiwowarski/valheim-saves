@@ -1,0 +1,355 @@
+﻿# Valheim saver for Windows (PowerShell 5.1+). Same logic as scripts/saver.sh.
+# The world is a folder: worlds_local\<WORLD>\ (*.chunk + _main.<N>.chunks/.db2/.fwl2/.ok).
+#
+# Usage:  .\saver.cmd <command> [options]     (or: powershell -ExecutionPolicy Bypass -File scripts\saver.ps1 <command>)
+#   status | load | save | release
+# Options: --yes, --force, --keep-lock
+# Exit codes: 0 OK, 1 error, 2 lock held by someone else, 3 confirmation needed, 4 game running
+
+param(
+  [Parameter(Position = 0)][string]$Command = "status",
+  [Parameter(ValueFromRemainingArguments = $true)][string[]]$Options = @()
+)
+
+$ErrorActionPreference = "Continue"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$RepoDir = Split-Path -Parent $PSScriptRoot
+Set-Location $RepoDir
+
+# ---------- configuration ----------
+$World = "Gayheim"
+$confPath = Join-Path $RepoDir "saver.conf"
+if (Test-Path $confPath) {
+  foreach ($line in Get-Content $confPath) {
+    if ($line -match '^\s*WORLD\s*=\s*"?([^"]+)"?\s*$') { $World = $Matches[1] }
+  }
+}
+if ($env:VALHEIM_WORLD) { $World = $env:VALHEIM_WORLD }
+$LockFile = Join-Path $RepoDir "HOST.lock"
+$StateFile = Join-Path $RepoDir ".saver-state"
+$BackupDir = Join-Path $RepoDir ".backups"
+$RepoW = Join-Path $RepoDir "worlds\$World"
+$RepoWRel = "worlds/$World"
+$LocalWorlds = if ($env:VALHEIM_WORLDS_DIR) { $env:VALHEIM_WORLDS_DIR } else { Join-Path $env:USERPROFILE "AppData\LocalLow\IronGate\Valheim\worlds_local" }
+$LocalW = Join-Path $LocalWorlds $World
+$MaxFileMB = 95
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+
+$OptYes = ($Options -contains "--yes") -or ($Options -contains "-y")
+$OptForce = $Options -contains "--force"
+$OptKeep = $Options -contains "--keep-lock"
+foreach ($o in $Options) {
+  if ($o -notin @("--yes", "-y", "--force", "--keep-lock")) {
+    Write-Host "✖ Unknown option: $o" -ForegroundColor Red; exit 1
+  }
+}
+
+function Info($m) { Write-Host $m }
+function Ok($m) { Write-Host "✔ $m" -ForegroundColor Green }
+function Warn($m) { Write-Host "⚠ $m" -ForegroundColor Yellow }
+function Fail($m, $code = 1) { Write-Host "✖ $m" -ForegroundColor Red; exit $code }
+
+function GitOut { $o = & git @args 2>$null; if ($LASTEXITCODE -ne 0) { return "" }; return ($o -join "`n") }
+
+function Get-Nick {
+  $n = $env:VALHEIM_NICK
+  if (-not $n) { $n = GitOut config user.name }
+  if (-not $n) { Fail 'I don''t know your nickname. Set it with: git config --global user.name "YourNick"' }
+  return $n
+}
+
+function Test-GameRunning {
+  return [bool](Get-Process -Name "valheim", "valheim_server" -ErrorAction SilentlyContinue)
+}
+
+function Confirm-Step($q) {
+  if ($OptYes) { return }
+  if (-not [Console]::IsInputRedirected) {
+    $a = Read-Host "$q [y/N]"
+    if ($a -match '^(y|yes)$') { return }
+    Fail "Aborted." 3
+  }
+  Fail "Confirmation needed: $q  (re-run with --yes if you are sure)" 3
+}
+
+# ---------- world folder helpers ----------
+function Save-No($dir) {
+  if (-not (Test-Path $dir)) { return $null }
+  $nums = Get-ChildItem -File $dir | ForEach-Object { if ($_.Name -match '^_main\.(\d+)\.ok$') { [int]$Matches[1] } }
+  if (-not $nums) { return $null }
+  return ($nums | Measure-Object -Maximum).Maximum
+}
+function Valid-World($dir) {
+  $n = Save-No $dir
+  return ($null -ne $n) -and (Test-Path (Join-Path $dir "_main.$n.db2")) -and (Test-Path (Join-Path $dir "_main.$n.fwl2"))
+}
+function Repo-HasWorld { Valid-World $RepoW }
+function Local-HasWorld { Valid-World $LocalW }
+
+function Folder-Signature($dir) {
+  $root = (Resolve-Path $dir).Path
+  $items = Get-ChildItem -File -Recurse $dir | Sort-Object FullName | ForEach-Object {
+    $_.FullName.Substring($root.Length).TrimStart('\', '/') + "|" + (Get-FileHash $_.FullName).Hash
+  }
+  return ($items -join "`n")
+}
+function Same-World {
+  if (-not (Test-Path $RepoW) -or -not (Test-Path $LocalW)) { return $false }
+  return (Folder-Signature $RepoW) -eq (Folder-Signature $LocalW)
+}
+function Newest-Mtime($dir) {
+  $f = Get-ChildItem -File $dir | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($f) { return $f.LastWriteTime } else { return [datetime]::MinValue }
+}
+
+function World-Commit { GitOut log -1 --format=%H -- $RepoWRel }
+function World-CommitTime { $t = GitOut log -1 --format=%ct -- $RepoWRel; if ($t) { [DateTimeOffset]::FromUnixTimeSeconds([int64]$t).LocalDateTime } else { $null } }
+function World-CommitDesc { GitOut log -1 "--format=%an, %ad" "--date=format:%Y-%m-%d %H:%M" -- $RepoWRel }
+
+# "newer" | "older" | "same": save number first, file times as a tie-breaker
+function Local-VsRepo {
+  if (Same-World) { return "same" }
+  $ln = Save-No $LocalW; $rn = Save-No $RepoW
+  if ($null -ne $ln -and $null -ne $rn -and $ln -ne $rn) { if ($ln -gt $rn) { return "newer" } else { return "older" } }
+  $lt = Newest-Mtime $LocalW; $rt = World-CommitTime
+  if ($rt -and $lt -gt $rt) { return "newer" } else { return "older" }
+}
+function Describe-Local { "save #$(Save-No $LocalW), modified $((Newest-Mtime $LocalW).ToString('yyyy-MM-dd HH:mm'))" }
+function Describe-Repo { "save #$(Save-No $RepoW) by $(World-CommitDesc)" }
+
+# Replace folder $dst with an exact copy of $src (old files removed), verified.
+function Mirror($src, $dst) {
+  $tmp = "$dst.saver-tmp"
+  if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
+  Copy-Item -Recurse $src $tmp
+  if ((Folder-Signature $src) -ne (Folder-Signature $tmp)) { Remove-Item -Recurse -Force $tmp; Fail "Copy verification failed ($tmp)." }
+  if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+  Move-Item $tmp $dst
+}
+
+function Backup-Local {
+  if (-not (Test-Path $LocalW)) { return }
+  $dest = Join-Path $BackupDir (Get-Date -Format "yyyyMMdd-HHmmss")
+  New-Item -ItemType Directory -Force -Path $dest | Out-Null
+  Copy-Item -Recurse $LocalW $dest
+  Info "Backup of your local world: .backups\$(Split-Path -Leaf $dest)\$World"
+}
+
+# ---------- git ----------
+function Require-Tools {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail "git is missing. Install Git for Windows: https://git-scm.com/download/win" }
+}
+
+function Require-Clean {
+  $d = GitOut status --porcelain
+  if ($d) { Fail "The repo has uncommitted changes, so I'm not touching anything:`n$d`nShow them to the agent or undo them: git stash" }
+}
+
+function Git-Pull {
+  Info "↓ Fetching the latest state from GitHub..."
+  & git pull --rebase --quiet
+  if ($LASTEXITCODE -ne 0) { Fail "git pull failed. Check your internet connection / conflicts (git status)." }
+}
+
+function Git-Push {
+  & git push --quiet 2>$null
+  if ($LASTEXITCODE -eq 0) { return $true }
+  Info "Someone pushed in the meantime, syncing..."
+  & git pull --rebase --quiet *> $null
+  if ($LASTEXITCODE -ne 0) { & git rebase --abort 2>$null; return $false }
+  & git push --quiet
+  return ($LASTEXITCODE -eq 0)
+}
+
+function Git-Commit($msg) {
+  $tmp = [IO.Path]::GetTempFileName()
+  [IO.File]::WriteAllText($tmp, $msg, $Utf8)
+  & git commit --quiet -F $tmp
+  $rc = $LASTEXITCODE
+  Remove-Item $tmp -Force
+  return ($rc -eq 0)
+}
+
+# ---------- host lock ----------
+function Lock-Get($key) {
+  if (-not (Test-Path $LockFile)) { return "" }
+  foreach ($l in [IO.File]::ReadAllLines($LockFile)) { if ($l -like "$key=*") { return $l.Substring($key.Length + 1) } }
+  return ""
+}
+function Lock-Describe {
+  if (-not (Test-Path $LockFile)) { return "free (nobody is hosting)" }
+  return "$(Lock-Get host) since $(Lock-Get since) (machine: $(Lock-Get machine))"
+}
+
+# ---------- commands ----------
+function Cmd-Status {
+  Require-Tools
+  & git fetch --quiet 2>$null
+  if ($LASTEXITCODE -ne 0) { Warn "Could not reach GitHub (showing local state)." }
+  $behind = GitOut rev-list --count "HEAD..@{u}"
+  if ($behind -and $behind -ne "0") {
+    Warn "Your repo is $behind commit(s) behind GitHub. The lock state below comes from GitHub; run load/save to sync."
+    $rl = GitOut show "@{u}:HOST.lock"
+    if ($rl) {
+      $h = ($rl -split "`n" | Where-Object { $_ -like "host=*" }) -replace '^host=', ''
+      $s = ($rl -split "`n" | Where-Object { $_ -like "since=*" }) -replace '^since=', ''
+      Info "Host: $h since $s"
+    } else { Info "Host: free (nobody is hosting)" }
+  } else { Info "Host: $(Lock-Describe)" }
+  Info "World: $World"
+  if (Repo-HasWorld) { Info "Last save in repo: $(Describe-Repo)" } else { Info "Last save in repo: none (the repo has no world yet)" }
+  Info "Game folder: $LocalW"
+  if (Local-HasWorld) {
+    if (-not (Repo-HasWorld)) { Info "Local world: $(Describe-Local)" }
+    else {
+      switch (Local-VsRepo) {
+        "same" { Info "Local world: identical to the repo" }
+        "newer" { Info "Local world: NEWER than the repo ($(Describe-Local)) – unsaved progress?" }
+        "older" { Info "Local world: OLDER than the repo ($(Describe-Local))" }
+      }
+    }
+  } elseif (Test-Path $LocalW) { Info "Local world: folder exists but looks incomplete (no _main.N.ok)" }
+  else { Info "Local world: not in the game folder" }
+  if (Test-GameRunning) { Info "Game: RUNNING" } else { Info "Game: not running" }
+}
+
+function Cmd-Load {
+  Require-Tools
+  $me = Get-Nick
+  if (Test-GameRunning) { Fail "Valheim is running. Close the game/server and try again." 4 }
+  Require-Clean
+  Git-Pull
+
+  $holder = Lock-Get host
+  if ($holder -and $holder -ne $me) {
+    if ($OptForce) { Warn "Taking the lock over from $holder (--force). If they are still playing, their progress will diverge!" }
+    else { Fail "The world is taken: hosted by $(Lock-Describe).`nAsk them to save. If you are sure they are not playing, use --force." 2 }
+  }
+
+  if (-not (Repo-HasWorld)) { Fail "The repo has no complete $World world yet ($RepoWRel/). The current host does the first upload: .\saver.cmd save" }
+
+  $rel = "missing"
+  if (Test-Path $LocalW) {
+    $rel = Local-VsRepo
+    switch ($rel) {
+      "same" { Info "Your local world is identical to the repo." }
+      "newer" {
+        Warn "Your local world ($(Describe-Local)) is NEWER than the repo ($(Describe-Repo))."
+        Warn "Loading will overwrite it (a backup goes to .backups\)."
+        Confirm-Step "Overwrite your newer local world with the repo version?"
+      }
+      "older" { Info "Your local world is older than the repo and will be replaced (with a backup)." }
+    }
+  }
+
+  if ($holder -ne $me) {
+    $lock = "host=$me`nsince=$((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))`nmachine=$env:COMPUTERNAME`n"
+    [IO.File]::WriteAllText($LockFile, $lock, $Utf8)
+    & git add HOST.lock
+    if (-not (Git-Commit "🔒 $me is hosting $World")) { Fail "Could not commit the lock." }
+    if (-not (Git-Push)) {
+      & git reset --hard --quiet "@{u}"
+      Fail "Someone else just took the world: $(Lock-Describe). Nothing was changed." 2
+    }
+    Ok "Lock taken: you ($me) are the host."
+  } else { Info "You already hold the lock." }
+
+  if ($rel -ne "same") {
+    Backup-Local
+    Mirror $RepoW $LocalW
+    Ok "World $World (save #$(Save-No $RepoW)) copied into the game."
+  }
+  [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
+  Ok "Done. Start Valheim and host the $World world. When you're finished: .\saver.cmd save"
+}
+
+function Cmd-Save {
+  Require-Tools
+  $me = Get-Nick
+  if (Test-GameRunning) { Fail "Valheim is running. Quit the game first (the world is written to disk on exit), then save." 4 }
+  if (-not (Local-HasWorld)) {
+    if (Test-Path (Join-Path $LocalWorlds "$World.db")) { Fail "Found $World.db in the old single-file format. This repo uses the folder format ($World\). Open the world once in a current Valheim version so it gets converted." }
+    Fail "Can't find a complete $World world in $LocalW (needs _main.N.ok/.db2/.fwl2)."
+  }
+  Require-Clean
+  Git-Pull
+
+  $holder = Lock-Get host
+  if ($holder -and $holder -ne $me) {
+    if ($OptForce) { Warn "Saving despite $holder's lock (--force)." }
+    else { Fail "The lock is held by $(Lock-Describe), not you. Your save would overwrite their game. If this is a mistake, use --force." 2 }
+  }
+  if (-not $holder -and (Repo-HasWorld)) {
+    Warn "Nobody held the lock, and the repo already has a world ($(Describe-Repo))."
+    Confirm-Step "Really upload your version of the world?"
+  }
+
+  $rel = "new"
+  if (Repo-HasWorld) {
+    $rel = Local-VsRepo
+    $base = if (Test-Path $StateFile) { ([IO.File]::ReadAllText($StateFile)).Trim() } else { "" }
+    $cur = World-Commit
+    if ($rel -ne "same" -and $base -and $base -ne $cur) {
+      Warn "Someone saved the world after you loaded it ($(Describe-Repo))."
+      Confirm-Step "Overwrite their save with your version?"
+    } elseif (-not $base -and $holder -eq $me) { Warn "I don't know which version you loaded (no .saver-state)." }
+    if ($rel -eq "older") {
+      Warn "Your local world ($(Describe-Local)) is OLDER than the repo ($(Describe-Repo))."
+      Confirm-Step "Upload the older version anyway?"
+    }
+  }
+
+  $big = Get-ChildItem -File -Recurse $LocalW | Where-Object { $_.Length -gt $MaxFileMB * 1MB }
+  if ($big) { Fail "These files are over $MaxFileMB MB and GitHub would reject them:`n$($big.FullName -join "`n")`nAsk the agent to set up Git LFS for them." }
+
+  if ($rel -eq "same") { Info "The world hasn't changed since the last save." }
+  else {
+    Mirror $LocalW $RepoW
+    & git add -A $RepoWRel
+  }
+  $release = -not $OptKeep
+  if ($release -and (Test-Path $LockFile)) { & git rm --quiet HOST.lock | Out-Null }
+
+  & git diff --cached --quiet
+  if ($LASTEXITCODE -eq 0) { Ok "Nothing to push."; return }
+
+  if ($rel -ne "same") {
+    $mb = [math]::Round(((Get-ChildItem -File -Recurse $RepoW | Measure-Object Length -Sum).Sum) / 1MB, 1)
+    $msg = "💾 Save $World #$(Save-No $RepoW): $me ($(Get-Date -Format 'yyyy-MM-dd HH:mm'), ${mb}M)"
+    if ($release) { $msg += " + 🔓" }
+  } else { $msg = "🔓 $me stopped hosting $World (world unchanged)" }
+  if (-not (Git-Commit $msg)) { Fail "Commit failed." }
+  Info "↑ Uploading to GitHub..."
+  if (-not (Git-Push)) { Fail "Push failed (conflict). Your commit is still local; do NOT delete the folder. Run status and show the output to the agent." }
+  [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
+  if ($rel -ne "same") { Ok "World saved to the repo (save #$(Save-No $RepoW))." }
+  if ($release) { Ok "Lock released, others can load the world now." } else { Ok "You still hold the lock." }
+}
+
+function Cmd-Release {
+  Require-Tools
+  $me = Get-Nick
+  Require-Clean
+  Git-Pull
+  if (-not (Test-Path $LockFile)) { Ok "Nobody holds the lock."; return }
+  $holder = Lock-Get host
+  if ($holder -ne $me -and -not $OptForce) { Fail "The lock is held by $holder, not you. Only release it if you know they are not playing: --force" 2 }
+  if ($holder -eq $me -and (Local-HasWorld) -and (Repo-HasWorld) -and (Local-VsRepo) -eq "newer") {
+    Warn "Your local world is newer than the repo. Releasing without saving drops that progress for everyone else."
+    Confirm-Step "Release the lock WITHOUT saving the world?"
+  }
+  & git rm --quiet HOST.lock | Out-Null
+  if (-not (Git-Commit "🔓 Lock released by $me (no save)")) { Fail "Commit failed." }
+  if (-not (Git-Push)) { Fail "Push failed." }
+  Ok "Lock released."
+}
+
+switch ($Command) {
+  "status" { Cmd-Status }
+  "load" { Cmd-Load }
+  "save" { Cmd-Save }
+  "release" { Cmd-Release }
+  default { Fail "Unknown command: $Command (available: status, load, save, release)" }
+}
+exit 0

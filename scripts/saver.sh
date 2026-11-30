@@ -1,0 +1,456 @@
+#!/usr/bin/env bash
+# Valheim saver: share one Valheim world through a git repository.
+# Works on macOS, Linux and Windows (Git Bash).
+#
+# The world is a folder: worlds_local/<WORLD>/ with *.chunk files and _main.<N>.{chunks,db2,fwl2,ok}.
+# <N> goes up with every in-game save. Valheim's own backups (<WORLD>_backup_auto-*) are not synced.
+#
+# Usage:  ./saver <command> [options]
+#   status                 show the host lock, the last save and the state of your local world
+#   load     [--yes] [--force]
+#                          pull + take the host lock + copy the world into the game
+#   save     [--yes] [--force] [--keep-lock]
+#                          copy the world from the game into the repo + commit + push + release the lock
+#   release  [--yes] [--force]
+#                          release the host lock without saving the world
+#
+# Options:
+#   --yes        confirm warnings about possibly losing progress
+#   --force      ignore a host lock held by someone else
+#   --keep-lock  save the world but keep hosting (e.g. a mid-session backup)
+#
+# Exit codes (important for the agent):
+#   0 OK
+#   1 error (git, missing files, etc.)
+#   2 the host lock is held by someone else
+#   3 confirmation needed (re-run with --yes once the user has decided)
+#   4 Valheim (game or dedicated server) is running
+#
+# Environment variables:
+#   VALHEIM_WORLD       world name (default: from saver.conf, then "Gayheim")
+#   VALHEIM_NICK        your nickname (default: git config user.name)
+#   VALHEIM_WORLDS_DIR  custom worlds_local folder
+
+set -u
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR" || exit 1
+
+# ---------- configuration ----------
+if [ -f "$REPO_DIR/saver.conf" ]; then
+  # shellcheck disable=SC1091
+  . "$REPO_DIR/saver.conf"
+fi
+WORLD="${VALHEIM_WORLD:-${WORLD:-Gayheim}}"
+LOCK_FILE="HOST.lock"
+STATE_FILE="$REPO_DIR/.saver-state"
+BACKUP_DIR="$REPO_DIR/.backups"
+REPO_W="$REPO_DIR/worlds/$WORLD"
+REPO_W_REL="worlds/$WORLD"
+MAX_FILE_MB=95
+
+OPT_YES=0; OPT_FORCE=0; OPT_KEEP=0
+
+c_red=""; c_yel=""; c_grn=""; c_bld=""; c_off=""
+if [ -t 1 ]; then c_red=$'\e[31m'; c_yel=$'\e[33m'; c_grn=$'\e[32m'; c_bld=$'\e[1m'; c_off=$'\e[0m'; fi
+info()  { printf '%s\n' "$*"; }
+ok()    { printf '%s✔ %s%s\n' "$c_grn" "$*" "$c_off"; }
+warn()  { printf '%s⚠ %s%s\n' "$c_yel" "$*" "$c_off" >&2; }
+fail()  { printf '%s✖ %s%s\n' "$c_red" "$1" "$c_off" >&2; exit "${2:-1}"; }
+
+os_kind() {
+  case "$(uname -s)" in
+    Darwin) echo mac ;;
+    MINGW*|MSYS*|CYGWIN*) echo win ;;
+    *) echo linux ;;
+  esac
+}
+OS="$(os_kind)"
+
+worlds_dir() {
+  if [ -n "${VALHEIM_WORLDS_DIR:-}" ]; then echo "$VALHEIM_WORLDS_DIR"; return; fi
+  case "$OS" in
+    mac)   echo "$HOME/Library/Application Support/IronGate/Valheim/worlds_local" ;;
+    win)   local up; up="$(cygpath -u "${USERPROFILE:-$HOME}" 2>/dev/null || echo "$HOME")"
+           echo "$up/AppData/LocalLow/IronGate/Valheim/worlds_local" ;;
+    linux) echo "$HOME/.config/unity3d/IronGate/Valheim/worlds_local" ;;
+  esac
+}
+LOCAL_WORLDS="$(worlds_dir)"
+LOCAL_W="$LOCAL_WORLDS/$WORLD"
+
+nick() {
+  local n="${VALHEIM_NICK:-$(git config user.name 2>/dev/null)}"
+  [ -n "$n" ] || fail "I don't know your nickname. Set it with: git config --global user.name \"YourNick\" (or VALHEIM_NICK)."
+  echo "$n"
+}
+
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+stamp()   { date +%Y%m%d-%H%M%S; }
+
+mtime() {
+  if [ "$OS" = mac ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi
+}
+fmt_epoch() {
+  if [ "$OS" = mac ]; then date -r "$1" '+%Y-%m-%d %H:%M'; else date -d "@$1" '+%Y-%m-%d %H:%M'; fi
+}
+
+game_running() {
+  case "$OS" in
+    win)
+      tasklist 2>/dev/null | grep -iE '^(valheim|valheim_server)\.exe' >/dev/null ;;
+    *)
+      local p
+      for p in valheim Valheim valheim.x86_64 valheim_server valheim_server.x86_64; do
+        pgrep -x "$p" >/dev/null 2>&1 && return 0
+      done
+      return 1 ;;
+  esac
+}
+
+confirm() {
+  # $1 = question. Asks interactively; without a TTY (agent mode) exits with code 3.
+  [ "$OPT_YES" = 1 ] && return 0
+  if [ -t 0 ]; then
+    printf '%s [y/N] ' "$1"
+    local a; read -r a
+    case "$a" in y|Y|yes|YES) return 0 ;; esac
+    fail "Aborted." 3
+  fi
+  fail "Confirmation needed: $1  (re-run with --yes if you are sure)" 3
+}
+
+# ---------- world folder helpers ----------
+# Highest save number N that has a _main.N.ok marker (empty if none).
+save_no() {
+  [ -d "$1" ] || return 0
+  ls "$1" 2>/dev/null | sed -n 's/^_main\.\([0-9][0-9]*\)\.ok$/\1/p' | sort -n | tail -1
+}
+
+# A world folder is complete when _main.N.{ok,db2,fwl2} exist for the newest N.
+valid_world() {
+  local n; n="$(save_no "$1")"
+  [ -n "$n" ] && [ -f "$1/_main.$n.db2" ] && [ -f "$1/_main.$n.fwl2" ]
+}
+
+repo_has_world()  { valid_world "$REPO_W"; }
+local_has_world() { valid_world "$LOCAL_W"; }
+
+same_world() { [ -d "$REPO_W" ] && [ -d "$LOCAL_W" ] && diff -rq "$REPO_W" "$LOCAL_W" >/dev/null 2>&1; }
+
+newest_mtime() {
+  local f t max=0
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
+    t="$(mtime "$f")"; [ "$t" -gt "$max" ] && max="$t"
+  done
+  echo "$max"
+}
+
+world_commit()      { git log -1 --format=%H  -- "$REPO_W_REL" 2>/dev/null; }
+world_commit_time() { git log -1 --format=%ct -- "$REPO_W_REL" 2>/dev/null; }
+world_commit_desc() { git log -1 --format='%an, %ad' --date=format:'%Y-%m-%d %H:%M' -- "$REPO_W_REL" 2>/dev/null; }
+
+# Compare local world to the repo world: prints "newer", "older" or "same".
+# Uses the in-game save number first, then file times as a tie-breaker.
+local_vs_repo() {
+  if same_world; then echo same; return; fi
+  local ln rn; ln="$(save_no "$LOCAL_W")"; rn="$(save_no "$REPO_W")"
+  if [ -n "$ln" ] && [ -n "$rn" ] && [ "$ln" != "$rn" ]; then
+    if [ "$ln" -gt "$rn" ]; then echo newer; else echo older; fi
+    return
+  fi
+  local lt rt; lt="$(newest_mtime "$LOCAL_W")"; rt="$(world_commit_time)"
+  if [ -n "$rt" ] && [ "$lt" -gt "$rt" ]; then echo newer; else echo older; fi
+}
+
+describe_local() {
+  echo "save #$(save_no "$LOCAL_W"), modified $(fmt_epoch "$(newest_mtime "$LOCAL_W")")"
+}
+describe_repo() {
+  echo "save #$(save_no "$REPO_W") by $(world_commit_desc)"
+}
+
+# Replace folder $2 with an exact copy of folder $1 (old files removed). Verifies the copy.
+mirror() {
+  local src="$1" dst="$2" tmp="$2.saver-tmp"
+  rm -rf "$tmp"
+  mkdir -p "$(dirname "$dst")"
+  cp -Rp "$src" "$tmp" || { rm -rf "$tmp"; fail "Copying the world failed."; }
+  diff -rq "$src" "$tmp" >/dev/null 2>&1 || { rm -rf "$tmp"; fail "Copy verification failed ($tmp)."; }
+  rm -rf "$dst"
+  mv "$tmp" "$dst" || fail "Could not move the copied world into place ($dst)."
+}
+
+backup_local() {
+  [ -d "$LOCAL_W" ] || return 0
+  local dest="$BACKUP_DIR/$(stamp)"
+  mkdir -p "$dest"
+  cp -Rp "$LOCAL_W" "$dest/" || fail "Could not back up your local world."
+  info "Backup of your local world: ${dest#"$REPO_DIR"/}/$WORLD"
+}
+
+# ---------- git ----------
+require_tools() {
+  command -v git >/dev/null || fail "git is missing. Install it (macOS: xcode-select --install, Windows: git-scm.com)."
+  command -v diff >/dev/null || fail "'diff' is missing (it ships with macOS and Git for Windows)."
+}
+
+require_clean() {
+  local dirty
+  dirty="$(git status --porcelain)"
+  [ -z "$dirty" ] || fail "The repo has uncommitted changes, so I'm not touching anything:
+$dirty
+Show them to the agent or undo them: git stash / git checkout -- ."
+}
+
+git_pull() {
+  info "↓ Fetching the latest state from GitHub..."
+  git pull --rebase --quiet || fail "git pull failed. Check your internet connection / conflicts (git status)."
+}
+
+# Push; on rejection, rebase once and retry. Returns 1 on conflict.
+git_push() {
+  git push --quiet 2>/dev/null && return 0
+  info "Someone pushed in the meantime, syncing..."
+  if ! git pull --rebase --quiet >/dev/null 2>&1; then
+    git rebase --abort 2>/dev/null
+    return 1
+  fi
+  git push --quiet
+}
+
+# ---------- host lock ----------
+lock_get() { [ -f "$LOCK_FILE" ] && sed -n "s/^$1=//p" "$LOCK_FILE" | head -1; }
+lock_holder() { lock_get host; }
+
+lock_describe() {
+  [ -f "$LOCK_FILE" ] || { echo "free (nobody is hosting)"; return; }
+  echo "$(lock_get host) since $(lock_get since) (machine: $(lock_get machine))"
+}
+
+# ---------- commands ----------
+cmd_status() {
+  require_tools
+  git fetch --quiet 2>/dev/null || warn "Could not reach GitHub (showing local state)."
+  local behind
+  behind="$(git rev-list --count HEAD..@{u} 2>/dev/null || echo 0)"
+  if [ "$behind" != 0 ]; then
+    warn "Your repo is $behind commit(s) behind GitHub. The lock state below comes from GitHub; run load/save to sync."
+    local remote_lock
+    remote_lock="$(git show "@{u}:$LOCK_FILE" 2>/dev/null)"
+    if [ -n "$remote_lock" ]; then
+      echo "${c_bld}Host:${c_off} $(printf '%s\n' "$remote_lock" | sed -n 's/^host=//p') since $(printf '%s\n' "$remote_lock" | sed -n 's/^since=//p')"
+    else
+      echo "${c_bld}Host:${c_off} free (nobody is hosting)"
+    fi
+  else
+    echo "${c_bld}Host:${c_off} $(lock_describe)"
+  fi
+  echo "${c_bld}World:${c_off} $WORLD"
+  if repo_has_world; then
+    echo "${c_bld}Last save in repo:${c_off} $(describe_repo)"
+  else
+    echo "${c_bld}Last save in repo:${c_off} none (the repo has no world yet)"
+  fi
+  echo "${c_bld}Game folder:${c_off} $LOCAL_W"
+  if local_has_world; then
+    if ! repo_has_world; then
+      echo "${c_bld}Local world:${c_off} $(describe_local)"
+    else
+      case "$(local_vs_repo)" in
+        same)  echo "${c_bld}Local world:${c_off} identical to the repo" ;;
+        newer) echo "${c_bld}Local world:${c_off} NEWER than the repo ($(describe_local)) – unsaved progress?" ;;
+        older) echo "${c_bld}Local world:${c_off} OLDER than the repo ($(describe_local))" ;;
+      esac
+    fi
+  elif [ -d "$LOCAL_W" ]; then
+    echo "${c_bld}Local world:${c_off} folder exists but looks incomplete (no _main.N.ok)"
+  else
+    echo "${c_bld}Local world:${c_off} not in the game folder"
+  fi
+  if game_running; then echo "${c_bld}Game:${c_off} RUNNING"; else echo "${c_bld}Game:${c_off} not running"; fi
+  return 0
+}
+
+cmd_load() {
+  require_tools
+  local me; me="$(nick)"
+  game_running && fail "Valheim is running. Close the game/server and try again." 4
+  require_clean
+  git_pull
+
+  # 1. host lock
+  local holder; holder="$(lock_holder)"
+  if [ -n "$holder" ] && [ "$holder" != "$me" ]; then
+    if [ "$OPT_FORCE" = 1 ]; then
+      warn "Taking the lock over from $holder (--force). If they are still playing, their progress will diverge!"
+    else
+      fail "The world is taken: hosted by $(lock_describe).
+Ask them to run ./saver save. If you are sure they are not playing, use --force." 2
+    fi
+  fi
+
+  repo_has_world || fail "The repo has no complete $WORLD world yet ($REPO_W_REL/). The current host does the first upload: ./saver save"
+
+  # 2. compare with the local world
+  local rel=missing
+  if [ -d "$LOCAL_W" ]; then
+    rel="$(local_vs_repo)"
+    case "$rel" in
+      same)  info "Your local world is identical to the repo." ;;
+      newer)
+        warn "Your local world ($(describe_local)) is NEWER than the repo ($(describe_repo))."
+        warn "Loading will overwrite it (a backup goes to .backups/)."
+        confirm "Overwrite your newer local world with the repo version?" ;;
+      older) info "Your local world is older than the repo and will be replaced (with a backup)." ;;
+    esac
+  fi
+
+  # 3. take the lock (before copying, so races are detected early)
+  if [ "$holder" != "$me" ]; then
+    printf 'host=%s\nsince=%s\nmachine=%s\n' "$me" "$(now_iso)" "$(hostname 2>/dev/null || echo ?)" > "$LOCK_FILE"
+    git add "$LOCK_FILE"
+    git commit --quiet -m "🔒 $me is hosting $WORLD" || fail "Could not commit the lock."
+    if ! git_push; then
+      git reset --hard --quiet "@{u}"
+      fail "Someone else just took the world: $(lock_describe). Nothing was changed." 2
+    fi
+    ok "Lock taken: you ($me) are the host."
+  else
+    info "You already hold the lock."
+  fi
+
+  # 4. copy
+  if [ "$rel" != same ]; then
+    backup_local
+    mirror "$REPO_W" "$LOCAL_W"
+    ok "World $WORLD (save #$(save_no "$REPO_W")) copied into the game."
+  fi
+  world_commit > "$STATE_FILE"
+  ok "Done. Start Valheim and host the $WORLD world. When you're finished: ./saver save"
+}
+
+cmd_save() {
+  require_tools
+  local me; me="$(nick)"
+  game_running && fail "Valheim is running. Quit the game first (the world is written to disk on exit), then save." 4
+  if ! local_has_world; then
+    [ -f "$LOCAL_WORLDS/$WORLD.db" ] && fail "Found $WORLD.db in the old single-file format. This repo uses the folder format ($WORLD/). Open the world once in a current Valheim version so it gets converted."
+    fail "Can't find a complete $WORLD world in $LOCAL_W (needs _main.N.ok/.db2/.fwl2)."
+  fi
+  require_clean
+  git_pull
+
+  # 1. host lock
+  local holder; holder="$(lock_holder)"
+  if [ -n "$holder" ] && [ "$holder" != "$me" ]; then
+    if [ "$OPT_FORCE" = 1 ]; then
+      warn "Saving despite $holder's lock (--force)."
+    else
+      fail "The lock is held by $(lock_describe), not you. Your save would overwrite their game. If this is a mistake, use --force." 2
+    fi
+  fi
+  if [ -z "$holder" ] && repo_has_world; then
+    warn "Nobody held the lock, and the repo already has a world ($(describe_repo))."
+    confirm "Really upload your version of the world?"
+  fi
+
+  # 2. freshness checks
+  local rel=new
+  if repo_has_world; then
+    rel="$(local_vs_repo)"
+    local base cur; base="$(cat "$STATE_FILE" 2>/dev/null)"; cur="$(world_commit)"
+    if [ "$rel" != same ] && [ -n "$base" ] && [ "$base" != "$cur" ]; then
+      warn "Someone saved the world after you loaded it ($(describe_repo))."
+      confirm "Overwrite their save with your version?"
+    elif [ -z "$base" ] && [ "$holder" = "$me" ]; then
+      warn "I don't know which version you loaded (no .saver-state)."
+    fi
+    if [ "$rel" = older ]; then
+      warn "Your local world ($(describe_local)) is OLDER than the repo ($(describe_repo))."
+      confirm "Upload the older version anyway?"
+    fi
+  fi
+
+  # 3. size guard (GitHub rejects files over 100 MB)
+  local big
+  big="$(find "$LOCAL_W" -type f -size +"${MAX_FILE_MB}"M 2>/dev/null)"
+  [ -z "$big" ] || fail "These files are over ${MAX_FILE_MB} MB and GitHub would reject them:
+$big
+Ask the agent to set up Git LFS for them."
+
+  # 4. copy into the repo
+  if [ "$rel" = same ]; then
+    info "The world hasn't changed since the last save."
+  else
+    mirror "$LOCAL_W" "$REPO_W"
+    git add -A "$REPO_W_REL"
+  fi
+
+  local release=1
+  [ "$OPT_KEEP" = 1 ] && release=0
+  if [ "$release" = 1 ] && [ -f "$LOCK_FILE" ]; then git rm --quiet "$LOCK_FILE"; fi
+
+  if git diff --cached --quiet; then
+    ok "Nothing to push."
+    return 0
+  fi
+
+  local msg
+  if [ "$rel" != same ]; then
+    local size; size="$(du -sh "$REPO_W" | cut -f1)"
+    msg="💾 Save $WORLD #$(save_no "$REPO_W"): $me ($(date '+%Y-%m-%d %H:%M'), $size)"
+    [ "$release" = 1 ] && msg="$msg + 🔓"
+  else
+    msg="🔓 $me stopped hosting $WORLD (world unchanged)"
+  fi
+  git commit --quiet -m "$msg" || fail "Commit failed."
+  info "↑ Uploading to GitHub..."
+  if ! git_push; then
+    fail "Push failed (conflict). Your commit is still local; do NOT delete the folder. Run ./saver status and show the output to the agent." 1
+  fi
+  world_commit > "$STATE_FILE"
+  [ "$rel" != same ] && ok "World saved to the repo (save #$(save_no "$REPO_W"))."
+  if [ "$release" = 1 ]; then ok "Lock released, others can load the world now."; else ok "You still hold the lock."; fi
+}
+
+cmd_release() {
+  require_tools
+  local me; me="$(nick)"
+  require_clean
+  git_pull
+  [ -f "$LOCK_FILE" ] || { ok "Nobody holds the lock."; return 0; }
+  local holder; holder="$(lock_holder)"
+  if [ "$holder" != "$me" ] && [ "$OPT_FORCE" != 1 ]; then
+    fail "The lock is held by $holder, not you. Only release it if you know they are not playing: --force" 2
+  fi
+  if [ "$holder" = "$me" ] && local_has_world && repo_has_world && [ "$(local_vs_repo)" = newer ]; then
+    warn "Your local world is newer than the repo. Releasing without saving drops that progress for everyone else."
+    confirm "Release the lock WITHOUT saving the world?"
+  fi
+  git rm --quiet "$LOCK_FILE"
+  git commit --quiet -m "🔓 Lock released by $me (no save)"
+  git_push || fail "Push failed."
+  ok "Lock released."
+}
+
+# ---------- main ----------
+CMD="${1:-status}"; [ $# -gt 0 ] && shift
+for a in "$@"; do
+  case "$a" in
+    --yes|-y) OPT_YES=1 ;;
+    --force) OPT_FORCE=1 ;;
+    --keep-lock) OPT_KEEP=1 ;;
+    *) fail "Unknown option: $a" ;;
+  esac
+done
+
+case "$CMD" in
+  status)  cmd_status ;;
+  load)    cmd_load ;;
+  save)    cmd_save ;;
+  release) cmd_release ;;
+  -h|--help|help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) fail "Unknown command: $CMD (available: status, load, save, release)" ;;
+esac
