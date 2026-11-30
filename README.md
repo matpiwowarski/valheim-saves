@@ -66,7 +66,7 @@ cd valheim-saves && ./saver status
    cd valheim-saves; .\saver.cmd status
    ```
 
-The repo is private, so the owner has to add you as a collaborator (GitHub → Settings → Collaborators). On the first `git clone`/`push` sign in to GitHub in the window that pops up.
+The repo is public, so anyone can clone it, but to save the world (push) the owner has to add you as a collaborator (GitHub → Settings → Collaborators). On your first save, sign in to GitHub in the window that pops up.
 
 Optional agent: install [Claude Code](https://claude.com/claude-code), go to the repo folder, type `claude`, then `/setup`.
 

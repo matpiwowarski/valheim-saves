@@ -53,7 +53,7 @@ Exit codes:
 Check in order and help fix:
 - `git --version` (macOS: `xcode-select --install`; Windows: Git for Windows).
 - `git config user.name` – the nickname shown in the lock. If empty, ask the player for a nickname and set `git config --global user.name "<nick>"` (and `user.email` if missing).
-- Can the repo talk to GitHub: `git fetch`. If it asks for a login, help them sign in (the repo is private; the owner must add them as a collaborator).
+- Can the repo talk to GitHub: `git fetch`. If it asks for a login, help them sign in (the repo is public, so cloning works without an account, but pushing saves requires being added as a collaborator by the owner).
 - Does the game folder (`worlds_local`) exist? If not, the player needs to launch Valheim once.
 
 ## Note on Steam Cloud
