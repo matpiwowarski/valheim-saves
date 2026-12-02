@@ -15,7 +15,7 @@
 #                          release the host lock without saving the world
 #   doctor                 check this computer is ready (git, GitHub sign-in, write access, game folder)
 #   resync   [--yes]       one-time switch after the owner compacted the history (docs/COMPACT-HISTORY.md)
-#   announce --code <join code> [--password <pw>]
+#   announce --code <join code> [--password <pw>] | --skip
 #                          post "server started" + join code/password to Discord (encrypted, via GitHub Actions; needs gh)
 #
 # Options:
@@ -49,6 +49,7 @@ fi
 WORLD="${VALHEIM_WORLD:-${WORLD:-Gayheim}}"
 LOCK_FILE="HOST.lock"
 STATE_FILE="$REPO_DIR/.saver-state"
+ANNOUNCE_FILE="$REPO_DIR/.saver-announce"   # pending | done | skipped (local, for the current hosting session)
 BACKUP_DIR="$REPO_DIR/.backups"
 REPO_W="$REPO_DIR/worlds/$WORLD"
 REPO_W_REL="worlds/$WORLD"
@@ -379,6 +380,9 @@ cmd_status() {
     echo "${c_bld}Local world:${c_off} not in the game folder"
   fi
   if game_running; then echo "${c_bld}Game:${c_off} RUNNING"; else echo "${c_bld}Game:${c_off} not running"; fi
+  if [ "$(lock_holder)" = "$(nick 2>/dev/null)" ] && [ "$(cat "$ANNOUNCE_FILE" 2>/dev/null)" = pending ]; then
+    warn "You're hosting but haven't announced the server on Discord yet: ./saver announce --code <join code> --password <password> (or --skip)"
+  fi
   return 0
 }
 
@@ -439,7 +443,13 @@ Ask them to run ./saver save. If you are sure they are not playing, use --force.
     ok "World $WORLD (save #$(save_no "$REPO_W")) copied into the game."
   fi
   world_commit > "$STATE_FILE"
-  ok "Done. Start Valheim and host the $WORLD world. When you're finished: ./saver save"
+  if [ "$holder" != "$me" ] || [ ! -f "$ANNOUNCE_FILE" ]; then echo pending > "$ANNOUNCE_FILE"; fi
+  ok "World ready. Start Valheim and host the $WORLD world (tick 'Start server')."
+  echo
+  echo "${c_bld}NEXT STEP (required):${c_off} once the server is running, announce it on Discord with the join code and password:"
+  echo "  ./saver announce --code <join code> --password <password>"
+  echo "  (no code/password: ./saver announce   ·   the host doesn't want to announce: ./saver announce --skip)"
+  echo "When you're finished playing: quit the game, then ./saver save"
 }
 
 cmd_save() {
@@ -501,6 +511,9 @@ Ask the agent to set up Git LFS for them."
     git add -A "$REPO_W_REL"
   fi
 
+  if [ "$(cat "$ANNOUNCE_FILE" 2>/dev/null)" = pending ]; then
+    warn "This hosting session was never announced on Discord (no join code was posted). Next time run './saver announce' after starting the server."
+  fi
   local release=1
   [ "$OPT_KEEP" = 1 ] && release=0
   if [ "$release" = 1 ] && [ -f "$LOCK_FILE" ]; then git rm --quiet "$LOCK_FILE"; fi
@@ -531,7 +544,7 @@ $(git_err_hint)" 1
   fi
   world_commit > "$STATE_FILE"
   [ "$rel" != same ] && ok "World saved to the repo (save #$(save_no "$REPO_W"))."
-  if [ "$release" = 1 ]; then ok "Lock released, others can load the world now."; else ok "You still hold the lock."; fi
+  if [ "$release" = 1 ]; then rm -f "$ANNOUNCE_FILE"; ok "Lock released, others can load the world now."; else ok "You still hold the lock."; fi
 }
 
 cmd_release() {
@@ -553,6 +566,7 @@ cmd_release() {
   git_push; local prc=$?
   [ $prc = 1 ] && fail "Upload failed: conflict with newer changes on GitHub. Show './saver status' to the agent." 1
   [ $prc != 0 ] && fail "Upload failed (not a conflict). Run './saver release' again to retry. $(git_err_hint)" 1
+  rm -f "$ANNOUNCE_FILE"
   ok "Lock released."
 }
 
@@ -605,8 +619,10 @@ cmd_doctor() {
   else note "world $WORLD is not in the game folder yet (that's fine: './saver load' puts it there)"; fi
   if game_running; then note "Valheim is running (close it before load/save)"; fi
 
-  if command -v gh >/dev/null && gh auth status >/dev/null 2>&1 && [ -f "$PUBKEY" ]; then good "Discord announce ready (gh signed in)"
-  else note "Discord announce of the join code needs the GitHub CLI signed in (gh auth login) and the owner's one-time key setup"; fi
+  if [ -n "${VALHEIM_ANNOUNCE_DRY_RUN:-}" ]; then note "Discord announce in dry-run mode (test)"
+  elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1 && [ -f "$PUBKEY" ]; then good "Discord announce ready (gh signed in)"
+  elif [ ! -f "$PUBKEY" ]; then note "Discord announce not set up by the owner yet (scripts/setup-announce-key.sh)"
+  else bad "Discord announce needs the GitHub CLI signed in (required for hosting)" "install gh (brew install gh / winget install --id GitHub.cli -e), then: gh auth login"; fi
   local mb; mb="$(repo_size_mb)"
   if [ "${mb:-0}" -ge "$REPO_WARN_MB" ]; then note "repo history is ${mb} MB: time to compact it (docs/COMPACT-HISTORY.md)"
   else good "repo history size OK (${mb} MB)"; fi
@@ -659,6 +675,7 @@ cmd_announce() {
   # ./saver announce --code <join code> [--password <password>]
   require_tools
   local me; me="$(nick)"
+  if [ "$OPT_SKIP" = 1 ]; then echo skipped > "$ANNOUNCE_FILE"; ok "OK, not announcing this session on Discord."; return 0; fi
   [ -f "$PUBKEY" ] || fail "Announcing isn't set up yet (no config/announce-public.pem). The repo owner runs scripts/setup-announce-key.sh once."
   command -v openssl >/dev/null || fail "openssl is missing (it ships with macOS and Git for Windows)."
   local holder; holder="$(lock_holder)"
@@ -673,21 +690,23 @@ cmd_announce() {
   local cipher
   cipher="$(printf 'v1\n%s\n%s\n%s\n%s\n' "$who_short" "$WORLD" "$code" "$pw" | encrypt_for_actions)"
   [ -n "$cipher" ] || fail "Could not encrypt the join code (openssl failed)."
-  if [ -n "${VALHEIM_ANNOUNCE_DRY_RUN:-}" ]; then printf 'DRY RUN, encrypted payload: %s\n' "$cipher"; ok "Encrypted (not sent)."; return 0; fi
+  if [ -n "${VALHEIM_ANNOUNCE_DRY_RUN:-}" ]; then printf 'DRY RUN, encrypted payload: %s\n' "$cipher"; echo done > "$ANNOUNCE_FILE"; ok "Encrypted (not sent)."; return 0; fi
   command -v gh >/dev/null || fail "The GitHub CLI (gh) is needed to announce. Install it (macOS: brew install gh, Windows: winget install --id GitHub.cli -e) and sign in: gh auth login"
   gh auth status >/dev/null 2>&1 || fail "The GitHub CLI isn't signed in. Run: gh auth login"
   local repo; repo="$(git remote get-url origin | sed -E 's#^(https://github.com/|git@github.com:)##; s#\.git$##')"
   gh workflow run discord.yml --repo "$repo" --ref main -f announce="$cipher" >/dev/null 2>&1 \
     || fail "Could not start the Discord announcement on GitHub (check gh auth status and your write access)."
+  echo done > "$ANNOUNCE_FILE"
   ok "Sent (encrypted). The Discord message appears in about 20 seconds${code:+ with join code $code}${pw:+ and the password as a spoiler}."
 }
 
 # ---------- main ----------
 CMD="${1:-status}"; [ $# -gt 0 ] && shift
-OPT_CODE=""; OPT_PASSWORD=""
+OPT_CODE=""; OPT_PASSWORD=""; OPT_SKIP=0
 while [ $# -gt 0 ]; do
   a="$1"; shift
   case "$a" in
+    --skip) OPT_SKIP=1 ;;
     --code) OPT_CODE="${1:-}"; [ $# -gt 0 ] && shift ;;
     --password) OPT_PASSWORD="${1:-}"; [ $# -gt 0 ] && shift ;;
     --yes|-y) OPT_YES=1 ;;

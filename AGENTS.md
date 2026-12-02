@@ -61,7 +61,11 @@ The script is non-interactive when run by an agent: instead of asking, it stops 
    - 2: someone else is hosting. `--force` only if the user confirms that person is definitely not playing (their unsaved progress would be lost).
    - 3: their local world is newer than the repo (maybe unsaved progress). Options: save their version first, or overwrite it with the repo version (`--yes`; a backup goes to `.backups/`).
    - 4 / 1: as in the table above.
-3. Once the server is running, ask for the **join code** (shown in game, e.g. in the server/invite panel) and the **server password** (if any). Then run `./saver announce --code <code> --password <password>` to post them to the group's Discord. If they have no code/password, run it without those options (friends join via Steam). `announce` needs the GitHub CLI signed in (`gh auth login`, see docs/FIRST-TIME-SETUP.md); if it isn't, offer to set it up or skip announcing.
+3. **Announce on Discord: MANDATORY, never skip this step.** A load is not finished until the server has been announced or the host explicitly declined. After the user starts the server, ask them for the **join code** (shown in game, e.g. in the server/invite panel) and the **server password** (if any), then run `./saver announce --code <code> --password <password>`.
+   - No join code/password (friends join via Steam): run `./saver announce` without options.
+   - Only if the host explicitly says they don't want to announce: `./saver announce --skip`. Never decide this yourself.
+   - If `announce` fails (e.g. the GitHub CLI isn't installed or signed in), fix it with the user right away (docs/FIRST-TIME-SETUP.md steps 2–3) and run it again. Don't just move on.
+   - The script tracks this: `load` ends with "NEXT STEP (required)", and `status` keeps warning "haven't announced" until it's done. Don't end the conversation while that warning would show.
 4. Remind them: when done, quit the game and ask you to save.
 
 ### Save ("I'm done playing")

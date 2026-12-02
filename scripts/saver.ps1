@@ -3,7 +3,7 @@
 #
 # Usage:  .\saver.cmd <command> [options]     (or: powershell -ExecutionPolicy Bypass -File scripts\saver.ps1 <command>)
 #   status | load | save | release | doctor | resync | announce
-# Options: --yes, --force, --keep-lock, --code <join code>, --password <pw> (announce)
+# Options: --yes, --force, --keep-lock, --code <join code>, --password <pw>, --skip (announce)
 # Exit codes: 0 OK, 1 error, 2 lock held by someone else, 3 confirmation needed, 4 game running
 
 param(
@@ -27,6 +27,9 @@ if (Test-Path $confPath) {
 if ($env:VALHEIM_WORLD) { $World = $env:VALHEIM_WORLD }
 $LockFile = Join-Path $RepoDir "HOST.lock"
 $StateFile = Join-Path $RepoDir ".saver-state"
+$AnnounceFile = Join-Path $RepoDir ".saver-announce"   # pending | done | skipped (local, for the current hosting session)
+function Announce-State { if (Test-Path $AnnounceFile) { ([IO.File]::ReadAllText($AnnounceFile)).Trim() } else { "" } }
+function Set-AnnounceState($v) { [IO.File]::WriteAllText($AnnounceFile, "$v`n", (New-Object System.Text.UTF8Encoding($false))) }
 $BackupDir = Join-Path $RepoDir ".backups"
 $RepoW = Join-Path $RepoDir "worlds\$World"
 $RepoWRel = "worlds/$World"
@@ -36,13 +39,14 @@ $MaxFileMB = 95
 $Junk = @(".DS_Store", "Thumbs.db", "desktop.ini")
 $Utf8 = New-Object System.Text.UTF8Encoding($false)
 
-$OptYes = $false; $OptForce = $false; $OptKeep = $false; $OptCode = ""; $OptPassword = ""
+$OptYes = $false; $OptForce = $false; $OptKeep = $false; $OptCode = ""; $OptPassword = ""; $OptSkip = $false
 $rest = @($Options)
 for ($k = 0; $k -lt $rest.Count; $k++) {
   switch ($rest[$k]) {
     { $_ -in "--yes", "-y" } { $OptYes = $true }
     "--force" { $OptForce = $true }
     "--keep-lock" { $OptKeep = $true }
+    "--skip" { $OptSkip = $true }
     "--code" { $k++; if ($k -lt $rest.Count) { $OptCode = $rest[$k] } }
     "--password" { $k++; if ($k -lt $rest.Count) { $OptPassword = $rest[$k] } }
     default { Write-Host "✖ Unknown option: $($rest[$k])" -ForegroundColor Red; exit 1 }
@@ -311,6 +315,9 @@ function Cmd-Status {
   } elseif (Test-Path $LocalW) { Info "Local world: folder exists but looks incomplete (no _main.N.ok)" }
   else { Info "Local world: not in the game folder" }
   if (Test-GameRunning) { Info "Game: RUNNING" } else { Info "Game: not running" }
+  if ((Lock-Get host) -and (Lock-Get host) -eq (GitOut config user.name) -and (Announce-State) -eq "pending") {
+    Warn "You're hosting but haven't announced the server on Discord yet: .\saver.cmd announce --code <join code> --password <password> (or --skip)"
+  }
 }
 
 function Cmd-Load {
@@ -362,7 +369,13 @@ function Cmd-Load {
     Ok "World $World (save #$(Save-No $RepoW)) copied into the game."
   }
   [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
-  Ok "Done. Start Valheim and host the $World world. When you're finished: .\saver.cmd save"
+  if ($holder -ne $me -or -not (Test-Path $AnnounceFile)) { Set-AnnounceState "pending" }
+  Ok "World ready. Start Valheim and host the $World world (tick 'Start server')."
+  Write-Host ""
+  Write-Host "NEXT STEP (required): once the server is running, announce it on Discord with the join code and password:"
+  Write-Host "  .\saver.cmd announce --code <join code> --password <password>"
+  Write-Host "  (no code/password: .\saver.cmd announce   ·   the host doesn't want to announce: .\saver.cmd announce --skip)"
+  Write-Host "When you're finished playing: quit the game, then .\saver.cmd save"
 }
 
 function Cmd-Save {
@@ -411,6 +424,7 @@ function Cmd-Save {
     Mirror $LocalW $RepoW
     & git add -A $RepoWRel
   }
+  if ((Announce-State) -eq "pending") { Warn "This hosting session was never announced on Discord (no join code was posted). Next time run 'announce' after starting the server." }
   $release = -not $OptKeep
   if ($release -and (Test-Path $LockFile)) { & git rm --quiet HOST.lock | Out-Null }
 
@@ -434,7 +448,7 @@ function Cmd-Save {
   if ($prc -ne 0) { Fail "Upload failed (not a conflict). Your save is kept safely in a local commit; run 'save' again to retry the upload.`n$(Git-ErrHint)" }
   [IO.File]::WriteAllText($StateFile, (World-Commit), $Utf8)
   if ($rel -ne "same") { Ok "World saved to the repo (save #$(Save-No $RepoW))." }
-  if ($release) { Ok "Lock released, others can load the world now." } else { Ok "You still hold the lock." }
+  if ($release) { Remove-Item -Force $AnnounceFile -ErrorAction SilentlyContinue; Ok "Lock released, others can load the world now." } else { Ok "You still hold the lock." }
 }
 
 function Cmd-Release {
@@ -451,6 +465,7 @@ function Cmd-Release {
   }
   & git rm --quiet HOST.lock | Out-Null
   if (-not (Git-Commit "🔓 Lock released by $me (no save)")) { Fail "Commit failed." }
+  Remove-Item -Force $AnnounceFile -ErrorAction SilentlyContinue
   $prc = Git-Push
   if ($prc -eq 1) { Fail "Upload failed: conflict with newer changes on GitHub. Show 'status' to the agent." }
   if ($prc -ne 0) { Fail "Upload failed (not a conflict). Run 'release' again to retry. $(Git-ErrHint)" }
@@ -502,7 +517,10 @@ function Cmd-Doctor {
   else { Note "world $World is not in the game folder yet (that's fine: 'load' puts it there)" }
   if (Test-GameRunning) { Note "Valheim is running (close it before load/save)" }
   $ghOk = $false; if (Get-Command gh -ErrorAction SilentlyContinue) { & gh auth status *> $null; $ghOk = ($LASTEXITCODE -eq 0) }
-  if ($ghOk -and (Test-Path $PubKeyXml)) { Good "Discord announce ready (gh signed in)" } else { Note "Discord announce of the join code needs the GitHub CLI signed in (gh auth login) and the owner's one-time key setup" }
+  if ($env:VALHEIM_ANNOUNCE_DRY_RUN) { Note "Discord announce in dry-run mode (test)" }
+  elseif ($ghOk -and (Test-Path $PubKeyXml)) { Good "Discord announce ready (gh signed in)" }
+  elseif (-not (Test-Path $PubKeyXml)) { Note "Discord announce not set up by the owner yet (scripts/setup-announce-key.sh)" }
+  else { Bad "Discord announce needs the GitHub CLI signed in (required for hosting)" "install gh (winget install --id GitHub.cli -e), then: gh auth login" }
   $mb = Repo-SizeMB
   if ($mb -ge $RepoWarnMB) { Note "repo history is $mb MB: time to compact it (docs/COMPACT-HISTORY.md)" } else { Good "repo history size OK ($mb MB)" }
   & git fetch --quiet 2>$null
@@ -555,6 +573,7 @@ function Clean-Field($v) { ("$v" -replace "`t", ' ' -replace '[\x00-\x1f]', '').
 function Cmd-Announce {
   Require-Tools
   $me = Get-Nick
+  if ($OptSkip) { Set-AnnounceState "skipped"; Ok "OK, not announcing this session on Discord."; return }
   if (-not (Test-Path $PubKeyXml)) { Fail "Announcing isn't set up yet (no config/announce-public.xml). The repo owner runs scripts/setup-announce-key.sh once." }
   $holder = Lock-Get host
   if ($holder -ne $me) { Warn "You don't hold the host lock (holder: $(if ($holder) { $holder } else { 'nobody' })). Announcing anyway." }
@@ -567,7 +586,7 @@ function Cmd-Announce {
   if ($pw.Length -gt 64) { Fail "The password is too long to announce (max 64 characters)." }
   if ($who.Length -gt 40) { $who = $who.Substring(0, 40) }
   try { $cipher = Encrypt-ForActions "v1`n$who`n$World`n$code`n$pw`n" } catch { Fail "Could not encrypt the join code: $($_.Exception.Message)" }
-  if ($env:VALHEIM_ANNOUNCE_DRY_RUN) { Write-Host "DRY RUN, encrypted payload: $cipher"; Ok "Encrypted (not sent)."; return }
+  if ($env:VALHEIM_ANNOUNCE_DRY_RUN) { Write-Host "DRY RUN, encrypted payload: $cipher"; Set-AnnounceState "done"; Ok "Encrypted (not sent)."; return }
   if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { Fail "The GitHub CLI (gh) is needed to announce. Install it: winget install --id GitHub.cli -e, then sign in: gh auth login" }
   & gh auth status *> $null
   if ($LASTEXITCODE -ne 0) { Fail "The GitHub CLI isn't signed in. Run: gh auth login" }
@@ -575,6 +594,7 @@ function Cmd-Announce {
   & gh workflow run discord.yml --repo $repo --ref main -f "announce=$cipher" *> $null
   if ($LASTEXITCODE -ne 0) { Fail "Could not start the Discord announcement on GitHub (check gh auth status and your write access)." }
   $extra = ""; if ($code) { $extra += " with join code $code" }; if ($pw) { $extra += " and the password as a spoiler" }
+  Set-AnnounceState "done"
   Ok "Sent (encrypted). The Discord message appears in about 20 seconds$extra."
 }
 

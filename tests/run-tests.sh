@@ -81,7 +81,7 @@ make_world "$T/game_Roman/$W" 10 roman
 mkdir -p "$T/game_Roman/${W}_backup_auto-20260101-000000"; echo x > "$T/game_Roman/${W}_backup_auto-20260101-000000/junk"
 touch "$T/game_Roman/$W/.DS_Store"
 
-run Roman doctor;  check "doctor: ready on a configured machine" 0 "Ready to play"
+VALHEIM_ANNOUNCE_DRY_RUN=1 run Roman doctor;  check "doctor: ready on a configured machine" 0 "Ready to play"
 run Roman load;    check "load with empty repo fails clearly" 1 "no complete"
 run Roman status;  check "status works before first upload" 0 "none"
 run Roman save;    check "first upload without lock" 0 "save #10"
@@ -90,6 +90,10 @@ assert ".DS_Store not committed" sh -c "! git -C '$T/Roman' ls-files | grep -q D
 run Roman status;  check "status: identical after save (.DS_Store ignored)" 0 "identical"
 
 run Mateusz load;  check "Mateusz loads" 0 "Lock taken"
+check "load tells the host to announce (required step)" 0 "NEXT STEP (required)"
+run Mateusz status; check "status reminds the host to announce" 0 "haven't announced"
+VALHEIM_ANNOUNCE_DRY_RUN=1 run Mateusz announce --skip; check "announce --skip records an explicit decline" 0 "not announcing"
+run Mateusz status; assert "no reminder after --skip" sh -c "! printf '%s' \"\$1\" | grep -q \"haven't announced\"" _ "$OUT"
 assert "world copied to Mateusz's game" same_dir "$T/game_Mateusz/$W" "$T/game_Roman/$W"
 run Roman load;    check "Roman blocked by Mateusz's lock" 2 "Mateusz"
 run Roman save;    check "Roman can't save over Mateusz's lock" 2 "not you"

@@ -62,7 +62,7 @@ Always ask for the nickname; don't invent one.
 
 ## 8. Discord announcements (optional)
 
-Posting the join code and password to Discord (`./saver announce`) uses the GitHub CLI from step 2–3, so `gh auth status` must show the account. Nothing else to set up for players.
+Posting the join code and password to Discord (`./saver announce`) is a required step whenever someone hosts, and it uses the GitHub CLI from steps 2–3, so `gh auth status` must show the account (`doctor` reports it as ✖ otherwise). Nothing else to set up for players.
 
 The repo owner does a one-time setup on their computer: `scripts/setup-announce-key.sh` (creates a key pair, stores the private key as the repo secret `ANNOUNCE_PRIVATE_KEY`, commits the public key). The Discord webhook itself is the repo secret `DISCORD_WEBHOOK_URL`.
 
