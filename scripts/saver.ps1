@@ -187,8 +187,21 @@ function History-Rewritten {
   return ($LASTEXITCODE -ne 0)
 }
 
+# If a pull brought a newer version of this script, restart with it (once).
+function Restart-IfUpdated($before) {
+  $after = GitOut rev-parse -q --verify "HEAD:scripts/saver.ps1"
+  if ($before -and $before -ne $after -and -not $env:SAVER_REEXEC) {
+    Info "↻ The saver scripts were updated, restarting with the new version..."
+    $env:SAVER_REEXEC = "1"
+    $exe = (Get-Process -Id $PID).Path
+    & $exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath $Command @Options
+    exit $LASTEXITCODE
+  }
+}
+
 function Git-Pull {
   Info "↓ Fetching the latest state from GitHub..."
+  $scriptBefore = GitOut rev-parse -q --verify "HEAD:scripts/saver.ps1"
   $null = Run-Git fetch --quiet
   if ($script:GitRc -eq 0 -and (History-Rewritten)) { Fail "The repo history on GitHub was compacted by the owner. Run 'resync' once, then try again." }
   $out = Run-Git pull --rebase --quiet
@@ -200,6 +213,7 @@ function Git-Pull {
     $script:GitErr = $out
     Fail "Could not download from GitHub. $(Git-ErrHint)"
   }
+  Restart-IfUpdated $scriptBefore
 }
 
 # Push. Returns 0 on success, 1 on a real conflict, 3 on any other error (network, HTTP, login).
@@ -259,6 +273,15 @@ function Lock-Describe {
 # ---------- commands ----------
 function Cmd-Status {
   Require-Tools
+  # Get the newest state first; only fast-forward a clean copy (status never risks local work).
+  if (-not (GitOut status --porcelain)) {
+    & git fetch --quiet 2>$null
+    if (-not (History-Rewritten)) {
+      $sb = GitOut rev-parse -q --verify "HEAD:scripts/saver.ps1"
+      & git pull --ff-only --quiet *> $null
+      if ($LASTEXITCODE -eq 0) { Restart-IfUpdated $sb }
+    }
+  }
   & git fetch --quiet 2>$null
   if ($LASTEXITCODE -ne 0) { Warn "Could not reach GitHub (showing local state)." }
   if (History-Rewritten) { Warn "The repo history on GitHub was compacted by the owner. Run 'resync' once." }

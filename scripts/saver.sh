@@ -36,6 +36,7 @@
 #   VALHEIM_WORLDS_DIR  custom worlds_local folder
 
 set -u
+ORIG_ARGS=("$@")
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR" || exit 1
@@ -253,9 +254,20 @@ history_rewritten() {
   ! git merge-base HEAD '@{u}' >/dev/null 2>&1
 }
 
+# If a pull brought a newer version of this script, restart with it (once).
+restart_if_updated() {
+  local before="$1" after
+  after="$(git rev-parse -q --verify HEAD:scripts/saver.sh 2>/dev/null)"
+  if [ -n "$before" ] && [ "$before" != "$after" ] && [ -z "${SAVER_REEXEC:-}" ]; then
+    info "↻ The saver scripts were updated, restarting with the new version..."
+    SAVER_REEXEC=1 exec bash "$REPO_DIR/scripts/saver.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
+  fi
+}
+
 git_pull() {
   info "↓ Fetching the latest state from GitHub..."
-  local out
+  local out script_before
+  script_before="$(git rev-parse -q --verify HEAD:scripts/saver.sh 2>/dev/null)"
   if out="$(git fetch --quiet 2>&1)" && history_rewritten; then
     fail "The repo history on GitHub was compacted by the owner. Run './saver resync' once, then try again." 1
   fi
@@ -267,6 +279,7 @@ git_pull() {
     GIT_ERR="$out"
     fail "Could not download from GitHub. $(git_err_hint)" 1
   fi
+  restart_if_updated "$script_before"
 }
 
 # Push. Returns 0 on success, 1 on a real conflict (someone else changed the same thing),
@@ -320,6 +333,11 @@ lock_describe() {
 # ---------- commands ----------
 cmd_status() {
   require_tools
+  # Get the newest state first; only fast-forward a clean copy (status never risks local work).
+  if [ -z "$(git status --porcelain)" ] && ! { git fetch --quiet 2>/dev/null && history_rewritten; }; then
+    local sb; sb="$(git rev-parse -q --verify HEAD:scripts/saver.sh 2>/dev/null)"
+    git pull --ff-only --quiet >/dev/null 2>&1 && restart_if_updated "$sb"
+  fi
   git fetch --quiet 2>/dev/null || warn "Could not reach GitHub (showing local state)."
   history_rewritten && warn "The repo history on GitHub was compacted by the owner. Run './saver resync' once."
   size_warning

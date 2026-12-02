@@ -194,6 +194,7 @@ run Mateusz release; check "release after resync" 0 "released"
 
 # Discord announce: join code + password encrypted for GitHub Actions (dry run: encrypt, don't send)
 export VALHEIM_ANNOUNCE_DRY_RUN=1
+mv "$T/Mateusz/config" "$T/config.saved" 2>/dev/null
 run Mateusz announce --code 123456; check "announce before owner setup explains it" 1 "setup-announce-key"
 K="$T/keys"; mkdir -p "$K" "$T/Mateusz/config"
 openssl genrsa -out "$K/key.pem" 2048 2>/dev/null
@@ -208,7 +209,18 @@ assert "decrypted join code is right" test "$(printf '%s' "$PLAIN" | sed -n 4p)"
 assert "decrypted password is right" test "$(printf '%s' "$PLAIN" | sed -n 5p)" = 'se"cret pw'
 assert "password is not visible in the encrypted payload" sh -c "! printf '%s' '$CIPHER' | grep -q secret"
 rm -rf "$T/Mateusz/config" "$K"
+[ -d "$T/config.saved" ] && mv "$T/config.saved" "$T/Mateusz/config"
 unset VALHEIM_ANNOUNCE_DRY_RUN
+
+# an updated script on GitHub is picked up and the command restarts with it
+F=scripts/saver.sh; [ "$IMPL" = ps ] && F=scripts/saver.ps1
+git -C "$T/Roman" pull -q 2>/dev/null
+printf '\n# updated by a maintainer\n' >> "$T/Roman/$F"
+git -C "$T/Roman" commit -qam "update script" && git -C "$T/Roman" push -q 2>/dev/null
+run Mateusz status; check "status pulls and restarts with the updated script" 0 "restarting with the new version"
+assert "Mateusz's copy is up to date after status" test "$(git -C "$T/Mateusz" rev-parse HEAD)" = "$(git -C "$T/remote.git" rev-parse main)"
+run Mateusz status; check "no restart when nothing changed" 0 "Host:"
+assert "second status did not restart" sh -c "! printf '%s' \"\$1\" | grep -q restarting" _ "$OUT"
 
 # dirty repo is refused
 rm -f "$T/Roman/.git/hooks/pre-push"; echo junk > "$T/Roman/stray.txt"

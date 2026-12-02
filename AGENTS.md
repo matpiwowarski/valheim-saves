@@ -11,6 +11,21 @@ This repo holds a group of friends' shared Valheim world. Whoever wants to play 
 - **You run the commands yourself.** Don't hand the user a list of commands to type unless your tools can't run them (then give one command at a time).
 - The user may just say "save", "load", "zapisz", "wczytaj", "can I play?", "set me up" etc. Map that to the procedures below.
 
+## Rule zero: always work on the latest version of the repo
+
+Other players save the world and the scripts/instructions get updated, so a copy that's even a few hours old can be outdated. **Before doing anything else in a conversation** (status, load, save, answering "is anyone playing?", editing files), run:
+
+```
+git pull --rebase
+```
+
+- If it succeeds, re-read AGENTS.md if it changed, and continue.
+- If it fails because of uncommitted changes, show them to the user and ask what to do (safety rule 5); never discard them.
+- If it fails because of the network or a login problem, tell the user and run `./saver doctor`; don't act on a stale copy.
+- If it says the histories are unrelated, the owner compacted the history: run `./saver resync`.
+
+The `./saver` commands also pull (and restart themselves if the scripts changed), but pulling first means you read the newest instructions and status too.
+
 ## The tool: `./saver`
 
 All world handling goes through one script. Never copy world files by hand.
@@ -42,11 +57,12 @@ The script is non-interactive when run by an agent: instead of asking, it stops 
 ### Load ("I want to play / host")
 1. `./saver status`; tell the user who is hosting (if anyone) and when the world was last saved.
 2. `./saver load`, then handle the exit code:
-   - 0: the world is in the game and the user is the host. Tell them: start Valheim → Start Game → **Gayheim** → tick **Start server** (set a password if they want) → Start. When done: quit the game and ask you to save.
-3. Once the server is running, ask for the **join code** (shown in game, e.g. in the server/invite panel) and the **server password** (if any). Then run `./saver announce --code <code> --password <password>` to post them to the group's Discord. If they have no code/password, run it without those options (friends join via Steam). `announce` needs the GitHub CLI signed in (`gh auth login`, see docs/FIRST-TIME-SETUP.md); if it isn't, offer to set it up or skip announcing.
+   - 0: the world is in the game and the user is the host. Tell them: start Valheim → Start Game → **Gayheim** → tick **Start server** (set a password if they want) → Start. Then continue with step 3.
    - 2: someone else is hosting. `--force` only if the user confirms that person is definitely not playing (their unsaved progress would be lost).
    - 3: their local world is newer than the repo (maybe unsaved progress). Options: save their version first, or overwrite it with the repo version (`--yes`; a backup goes to `.backups/`).
    - 4 / 1: as in the table above.
+3. Once the server is running, ask for the **join code** (shown in game, e.g. in the server/invite panel) and the **server password** (if any). Then run `./saver announce --code <code> --password <password>` to post them to the group's Discord. If they have no code/password, run it without those options (friends join via Steam). `announce` needs the GitHub CLI signed in (`gh auth login`, see docs/FIRST-TIME-SETUP.md); if it isn't, offer to set it up or skip announcing.
+4. Remind them: when done, quit the game and ask you to save.
 
 ### Save ("I'm done playing")
 1. Make sure the game is closed (ask, or check the "Game:" line of `./saver status`).
